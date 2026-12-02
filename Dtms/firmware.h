@@ -15,7 +15,14 @@
 #define DEVICE_API_KEY      "cms-device-key-default"
 #endif
 
-#define API_DATA_PATH       "/api/data?api_key=" DEVICE_API_KEY
-#define API_FW_CHECK_PATH   "/api/iot/firmware/check"
-#define API_FW_STATUS_PATH  "/api/iot/firmware/status"
-#define API_COMMANDS_PATH   "/api/commands"
+// Cellular APN. Override per SIM provider with -DGSM_APN="\"jionet\"" etc.
+#ifndef GSM_APN
+#define GSM_APN             "airtelgprs.com"
+#endif
+
+#define API_DATA_PATH         "/api/data?api_key=" DEVICE_API_KEY
+#define API_HEARTBEAT_PATH    "/api/heartbeat?api_key=" DEVICE_API_KEY
+#define API_FW_CHECK_PATH     "/api/iot/firmware/check"
+#define API_FW_STATUS_PATH    "/api/iot/firmware/status"
+#define API_COMMANDS_PATH     "/api/commands"
+#define API_RESET_ENERGY_PATH "/api/iot/reset-energy?api_key=" DEVICE_API_KEY

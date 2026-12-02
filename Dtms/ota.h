@@ -2,300 +2,340 @@
 
 #include <Arduino.h>
 #include <Update.h>
+#include <mbedtls/md.h>
 #include "simcom_gsm.h"
 #include "device_id.h"
 
 extern bool otaInProgress;
 extern String otaStatus;
 
-#ifndef OTA_CHECK_INTERVAL_MS
-#define OTA_CHECK_INTERVAL_MS 60000
-#endif
 #ifndef OTA_REBOOT_DELAY_MS
 #define OTA_REBOOT_DELAY_MS 3000
 #endif
 
+// Bytes requested per ranged HTTP GET. Small enough that the modem's HTTP
+// buffer can hand over a whole chunk without stalling, large enough to keep
+// per-request overhead reasonable over a cellular link.
+#ifndef OTA_CHUNK_BYTES
+#define OTA_CHUNK_BYTES 32768
+#endif
+
+// Consecutive zero-progress chunk requests tolerated before giving up.
+#ifndef OTA_MAX_STALLS
+#define OTA_MAX_STALLS 5
+#endif
+
+// Overall budget for one download attempt. The backend signs the download URL
+// with a one-hour JWT, so grinding on past this point can only fail on an
+// expired token -- better to abort cleanly and let the next poll retry with a
+// freshly signed URL. Without this, slow progress that never stalls outright
+// could keep the loop blocked indefinitely.
+#ifndef OTA_TOTAL_TIMEOUT_MS
+#define OTA_TOTAL_TIMEOUT_MS 2700000UL   // 45 min
+#endif
+
+// Optional progress hook, so the LCD can show download state during the
+// (minutes-long) blocking download. Set it from the sketch; leave it null to
+// disable. Signature: (percent 0..100, phase label).
+typedef void (*OtaProgressFn)(int pct, const char *phase);
+extern OtaProgressFn otaProgressCb;
+
 inline void setupOTA()
 {
   otaInProgress = false;
+  otaStatus = "";
 }
 
-// ==================== HTTP Firmware Download (Re-fetch Strategy) ====================
-// Phase 1: Cursor-based AT+HTTPREAD=<len> — single burst for ~75%
-// Phase 2: Re-fetch HTTP session + offset-based AT+HTTPREAD=offset,len — repeat until done
+// ==================== Streaming SHA-256 ====================
+// The generic mbedtls_md_* API is used instead of mbedtls_sha256_*: its symbol
+// names are identical across the mbedTLS 2.x and 3.x builds shipped by
+// different ESP32 Arduino cores, whereas mbedtls_sha256_starts() was renamed
+// to/from mbedtls_sha256_starts_ret() between those versions.
+
+struct Sha256Stream
+{
+  mbedtls_md_context_t ctx;
+  bool active = false;
+
+  bool begin()
+  {
+    const mbedtls_md_info_t *info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+    if (info == nullptr) return false;
+
+    mbedtls_md_init(&ctx);
+    if (mbedtls_md_setup(&ctx, info, 0) != 0) { mbedtls_md_free(&ctx); return false; }
+    if (mbedtls_md_starts(&ctx) != 0)         { mbedtls_md_free(&ctx); return false; }
+
+    active = true;
+    return true;
+  }
+
+  void update(const uint8_t *data, size_t len)
+  {
+    if (active) mbedtls_md_update(&ctx, data, len);
+  }
+
+  String finishHex()
+  {
+    if (!active) return "";
+
+    uint8_t digest[32];
+    int rc = mbedtls_md_finish(&ctx, digest);
+    mbedtls_md_free(&ctx);
+    active = false;
+    if (rc != 0) return "";
+
+    char hex[65];
+    for (int i = 0; i < 32; i++)
+      snprintf(hex + (i * 2), 3, "%02x", digest[i]);
+    hex[64] = '\0';
+    return String(hex);
+  }
+
+  void cancel()
+  {
+    if (active) { mbedtls_md_free(&ctx); active = false; }
+  }
+};
+
+// ==================== Firmware Download ====================
+// The backend's download route honours ?start=&end= byte ranges, so the image
+// is pulled in bounded chunks with a fresh HTTP session each time rather than
+// trying to drag a whole multi-hundred-KB binary through one modem session.
 //
-// Response formats (cursor): +HTTPREAD: <len>\r\n<data>\r\n+HTTPREAD: <len2>\r\n...\r\n+HTTPREAD: 0\r\nOK\r\n
-// Response formats (offset): +HTTPREAD: <len>\r\n<data>\r\nOK\r\n
+// Resume is implicit: every byte handed to the callback is flashed immediately
+// and counted, so the next request simply asks for whatever is left. A chunk
+// that dies halfway costs nothing -- the following request picks up at the
+// exact byte offset reached.
+//
+// If the far end ignores range parameters and returns the whole body, the
+// first request completes the image in one pass, which is also correct. A
+// server that honours `end` but ignores `start` would produce a corrupt image;
+// that is precisely what the SHA-256 check below exists to catch.
 
-// === HTTP session helper ===
-static bool httpFetch(const String &fwUrl, int &outCode, int &outLen)
+inline String otaRangeUrl(const String &base, size_t start, size_t end)
 {
-  if (!httpSetupSession()) return false;
-  if (httpCmd("AT+HTTPPARA=\"URL\",\"" + fwUrl + "\"", 500).indexOf("ERROR") >= 0) return false;
-
-  String resp = httpActionCmd(0, 180000);
-  int idx = resp.indexOf("+HTTPACTION:");
-  if (idx < 0) return false;
-
-  int c1 = resp.indexOf(',', idx + 12);
-  int c2 = resp.indexOf(',', c1 + 1);
-  int c3 = resp.indexOf(',', c2 + 1);
-  if (c1 < 0 || c2 < 0) return false;
-
-  outCode = resp.substring(c1 + 1, c2).toInt();
-  if (c3 > 0) outLen = resp.substring(c2 + 1, c3).toInt();
-  else outLen = resp.substring(c2 + 1).toInt();
-  return outCode == 200 && outLen > 0;
+  String url = base;
+  url += (base.indexOf('?') >= 0) ? '&' : '?';
+  url += "start=";
+  url += String((unsigned long)start);
+  url += "&end=";
+  url += String((unsigned long)end);
+  return url;
 }
 
-// Read a length value from serial (ASCII until \n)
-static bool readLen(size_t &out)
+// Downloads, flashes and verifies a firmware image.
+//
+// Returns true when a verified image is staged in the inactive OTA partition.
+// The caller is responsible for rebooting -- performOTA() deliberately does
+// not restart, so the command-acknowledgement round trip can complete first.
+// expectedSha256 is mandatory, not defaulted: an unverified image is refused
+// below, so a caller that cannot supply a digest should not reach this at all.
+inline bool performOTA(const String &fwUrl, const String &version,
+                       size_t totalSize, const String &expectedSha256)
 {
-  unsigned long t = millis();
-  String line;
-  while (millis() - t < 5000)
+  if (otaInProgress)
   {
-    while (SerialGSM.available())
-    {
-      char c = SerialGSM.read();
-      if (c == '\n') { line.trim(); out = (size_t)line.toInt(); return true; }
-      line += c;
-    }
+    Serial.println("[OTA] Already in progress -- request ignored");
+    return false;
   }
-  return false;
-}
-
-struct ReadResult { enum { TIMEOUT, END_OF_DATA, DATA }; };
-
-// Reads one chunk from the modem's HTTP buffer at the given offset.
-// Updates *written with bytes read; caller writes buf[0 .. (written-prevWritten)] to flash.
-static int readOffsetChunk(size_t offset, size_t chunkLen, uint8_t *buf, size_t bufSize,
-                            size_t &written, size_t totalSize, int &lastPct)
-{
-  delay(10);
-  SerialGSM.print("AT+HTTPREAD=");
-  SerialGSM.print(offset);
-  SerialGSM.print(",");
-  SerialGSM.println(chunkLen);
-
-  const char prefix[] = "+HTTPREAD: ";
-  size_t pPos = 0;
-  unsigned long deadline = millis() + 30000;
-
-  while (millis() < deadline)
-  {
-    if (SerialGSM.available())
-    {
-      char c = SerialGSM.read();
-      if (c == prefix[pPos]) pPos++;
-      else pPos = (c == prefix[0]) ? 1 : 0;
-      if (pPos == strlen(prefix))
-      {
-        size_t segLen = 0;
-        if (!readLen(segLen)) return ReadResult::TIMEOUT;
-        if (segLen == 0) return ReadResult::END_OF_DATA;
-
-        size_t toRead = min(segLen, bufSize);
-        size_t got = SerialGSM.readBytes(buf, toRead);
-        if (got > 0)
-        {
-          written += got;
-          int pct = (int)((written * 100UL) / totalSize);
-          if (pct != lastPct) { lastPct = pct; Serial.printf("[OTA] %d%% (%d/%d KB)\n", pct, (int)(written/1024), (int)(totalSize/1024)); }
-        }
-        consumeOK(3000);
-        return (got > 0) ? ReadResult::DATA : ReadResult::TIMEOUT;
-      }
-    }
-  }
-
-  Serial.printf("[OTA] TIMEOUT at offset %u\n", (unsigned)offset);
-  unsigned long dumpDeadline = millis() + 200;
-  Serial.print("[OTA] Raw: \"");
-  while (millis() < dumpDeadline) {
-    while (SerialGSM.available()) {
-      char c = SerialGSM.read();
-      if (c >= 32 && c < 127) Serial.print(c);
-      else Serial.printf("\\x%02X", (uint8_t)c);
-    }
-  }
-  Serial.println("\"");
-  return ReadResult::TIMEOUT;
-}
-
-inline bool performOTA(const String &fwUrl, const String &version, size_t totalSize)
-{
-  otaInProgress = true;
-  otaStatus = "Starting OTA...";
 
   if (!gsmReady)
   {
+    Serial.println("[OTA] GSM not ready");
     reportFirmwareStatus("failed", "GSM not ready");
-    otaInProgress = false;
     return false;
   }
 
-  Serial.printf("[OTA] Target: %d KB (%u bytes)\n", (int)(totalSize / 1024), (unsigned)totalSize);
+  if (totalSize == 0)
+  {
+    Serial.println("[OTA] Refusing update with unknown image size");
+    reportFirmwareStatus("failed", "Unknown image size");
+    return false;
+  }
+
+  // An image is never flashed without a digest to check it against.
+  //
+  // The backend's Firmware schema makes sha256 mandatory and every response
+  // that carries firmware_url also carries sha256, so a missing digest means
+  // something is wrong rather than merely unavailable. It is also the only
+  // defence against the one failure mode this chunked download cannot detect
+  // on its own: a server that honours `end` but ignores `start` would return
+  // overlapping ranges and assemble a plausible-looking but corrupt image.
+  if (expectedSha256.length() != 64)
+  {
+    Serial.println("[OTA] Refusing update: no usable sha256 digest supplied");
+    reportFirmwareStatus("failed", "no sha256 digest -- refused");
+    return false;
+  }
+
+  otaInProgress = true;
+  otaStatus = "Starting";
+
+  Serial.printf("[OTA] Target v%s, %u bytes (%u KB)\n",
+                version.c_str(), (unsigned)totalSize, (unsigned)(totalSize / 1024));
+
   if (!Update.begin(totalSize, U_FLASH))
   {
-    reportFirmwareStatus("failed", "No partition");
-    otaInProgress = false; return false;
+    Serial.printf("[OTA] Update.begin failed (err %d)\n", Update.getError());
+    reportFirmwareStatus("failed", "No OTA partition for " + String((unsigned)totalSize) + " bytes");
+    otaInProgress = false;
+    return false;
   }
 
-  const size_t NEED = totalSize;
+  Sha256Stream sha;
+  if (!sha.begin())
+  {
+    // Cannot verify, so do not flash. Aborting here leaves the running image
+    // untouched, which is always the safe outcome.
+    Serial.println("[OTA] SHA-256 context unavailable -- aborting rather than flashing unverified");
+    Update.abort();
+    reportFirmwareStatus("failed", "sha256 context unavailable");
+    otaInProgress = false;
+    return false;
+  }
+
+  reportFirmwareStatus("downloading", version);
+
+  const unsigned long startedAt = millis();
   size_t written = 0;
   int lastPct = -1;
-  uint8_t buf[4096];
+  int stalls = 0;
+  bool failed = false;
+  String failReason;
 
-  // ---- Phase 1: Cursor-based burst (single session) ----
+  while (written < totalSize && !failed)
   {
-    int code = 0, respLen = 0;
-    if (!httpFetch(fwUrl, code, respLen))
+    if (millis() - startedAt > OTA_TOTAL_TIMEOUT_MS)
     {
-      reportFirmwareStatus("failed", "HTTP fetch");
-      Update.abort(); otaInProgress = false; return false;
-    }
-    Serial.printf("[OTA] HTTP %d, %d bytes\n", code, respLen);
-
-    drainSerial();
-    SerialGSM.print("AT+HTTPREAD=");
-    SerialGSM.println(NEED);
-
-    const char prefix[] = "+HTTPREAD: ";
-    size_t pPos = 0;
-    size_t segLen = 0;
-    unsigned long lastData = millis();
-
-    while (written < NEED && millis() - lastData < 20000)
-    {
-      if (segLen > 0)
-      {
-        size_t want = segLen > sizeof(buf) ? sizeof(buf) : segLen;
-        size_t got = SerialGSM.readBytes(buf, want);
-        if (got > 0)
-        {
-          lastData = millis();
-          if (Update.write(buf, got) != got) { reportFirmwareStatus("failed", "Flash"); Update.abort(); otaInProgress = false; return false; }
-          segLen -= got;
-          written += got;
-          int pct = (int)((written * 100UL) / NEED);
-          if (pct != lastPct) { lastPct = pct; otaStatus = String(pct) + "%"; Serial.printf("[OTA] %d%% (%d/%d KB)\n", pct, (int)(written/1024), (int)(NEED/1024)); }
-        }
-        continue;
-      }
-
-      if (SerialGSM.available())
-      {
-        char c = SerialGSM.read();
-        if (c == prefix[pPos]) pPos++;
-        else pPos = (c == prefix[0]) ? 1 : 0;
-        if (pPos == strlen(prefix))
-        {
-          pPos = 0;
-          if (!readLen(segLen)) break;
-          if (segLen == 0) break;
-        }
-      }
+      failed = true;
+      failReason = "timed out after " + String((unsigned long)((millis() - startedAt) / 60000UL))
+                 + " min at " + String((unsigned long)written) + "/" + String((unsigned long)totalSize);
+      break;
     }
 
-    consumeOK(3000);
-    Serial.printf("[OTA] Phase 1 done: %u/%u bytes\n", (unsigned)written, (unsigned)NEED);
-  }
+    const size_t remaining = totalSize - written;
+    const size_t want = (remaining < (size_t)OTA_CHUNK_BYTES) ? remaining : (size_t)OTA_CHUNK_BYTES;
+    const size_t before = written;
 
-  if (written >= NEED) goto finalize;
-
-  // ---- Phase 2: Re-fetch + offset reads (repeat until complete) ----
-  {
-    for (int session = 0; session < 20 && written < NEED; session++)
-    {
-      httpCmd("AT+HTTPTERM", 500);
-      delay(300);
-
-      int code = 0, respLen = 0;
-      if (!httpFetch(fwUrl, code, respLen))
+    long got = gsmHttpGetBody(
+      otaRangeUrl(fwUrl, written, written + want),
+      [&](uint8_t *data, size_t len, size_t, size_t) -> bool
       {
-        Serial.println("[OTA] Re-fetch failed, token may have expired");
+        // Never write past the declared image size, however much the server sends.
+        if (written + len > totalSize) len = totalSize - written;
+        if (len == 0) return false;
+
+        if (Update.write(data, len) != len)
+        {
+          failed = true;
+          failReason = "flash write failed at " + String((unsigned long)written);
+          return false;
+        }
+
+        sha.update(data, len);
+        written += len;
+
+        int pct = (int)((written * 100UL) / totalSize);
+        if (pct != lastPct)
+        {
+          lastPct = pct;
+          otaStatus = String(pct) + "%";
+          Serial.printf("[OTA] %d%% (%u/%u KB)\n", pct,
+                        (unsigned)(written / 1024), (unsigned)(totalSize / 1024));
+          if (otaProgressCb) otaProgressCb(pct, "DOWNLOAD");
+        }
+        return true;
+      });
+
+    if (failed) break;
+
+    if (written == before)
+    {
+      if (++stalls >= OTA_MAX_STALLS)
+      {
+        failed = true;
+        failReason = "stalled at " + String((unsigned long)written) + "/" + String((unsigned long)totalSize);
         break;
       }
+      Serial.printf("[OTA] No progress at %u bytes (request returned %ld), retry %d/%d\n",
+                    (unsigned)written, got, stalls, OTA_MAX_STALLS);
+      delay(1000UL * stalls);
+      continue;
+    }
 
-      int timeouts = 0;
-      for (int chunk = 0; chunk < 8 && written < NEED && timeouts < 3; chunk++)
-      {
-        size_t prevWritten = written;
-        size_t want = min((size_t)4096, NEED - written);
-        int r = readOffsetChunk(written, want, buf, sizeof(buf), written, NEED, lastPct);
-        size_t got = written - prevWritten;
+    stalls = 0;
+  }
 
-        if (r == ReadResult::DATA && got > 0)
-        {
-          if (Update.write(buf, got) != got)
-          {
-            reportFirmwareStatus("failed", "Flash");
-            Update.abort(); otaInProgress = false; return false;
-          }
-          timeouts = 0;
-        }
-        else if (r == ReadResult::END_OF_DATA)
-        {
-          break;
-        }
-        else
-        {
-          timeouts++;
-          delay(500);
-        }
-      }
+  // ---- Verify before committing ----
+  if (!failed)
+  {
+    String actual = sha.finishHex();
+    String expect = expectedSha256;
+    expect.toLowerCase();
+
+    if (actual.length() != 64 || actual != expect)
+    {
+      failed = true;
+      failReason = "sha256 mismatch";
+      Serial.println("[OTA] DIGEST MISMATCH -- refusing to boot this image");
+      Serial.println("[OTA]   expected: " + expect);
+      Serial.println("[OTA]   actual  : " + actual);
+    }
+    else
+    {
+      Serial.println("[OTA] SHA-256 verified");
     }
   }
-
-  if (written < NEED)
+  else
   {
-    Serial.printf("[OTA] Incomplete: %u/%u\n", (unsigned)written, (unsigned)NEED);
-    reportFirmwareStatus("failed", "Incomplete");
-    Update.abort(); otaInProgress = false; return false;
+    sha.cancel();
   }
 
-finalize:
-  // --- Finalize ---
-  if (Update.hasError())
+  if (failed)
   {
-    reportFirmwareStatus("failed", "Flash error");
+    Serial.println("[OTA] FAILED: " + failReason);
     Update.abort();
+    otaStatus = "Failed";
+    if (otaProgressCb) otaProgressCb(lastPct < 0 ? 0 : lastPct, "FAILED");
+    reportFirmwareStatus("failed", failReason);
     otaInProgress = false;
     return false;
   }
 
-  if (!Update.end())
+  if (Update.hasError() || !Update.end())
   {
-    reportFirmwareStatus("failed", "Finalize");
+    String why = "finalize failed (err " + String(Update.getError()) + ")";
+    Serial.println("[OTA] " + why);
+    Update.abort();
+    otaStatus = "Failed";
+    if (otaProgressCb) otaProgressCb(lastPct < 0 ? 0 : lastPct, "FAILED");
+    reportFirmwareStatus("failed", why);
     otaInProgress = false;
     return false;
   }
 
+  otaStatus = "Completed";
+  if (otaProgressCb) otaProgressCb(100, "DONE");
   reportFirmwareStatus("success", version);
-  otaStatus = "Completed!";
-  Serial.println("[OTA] Done, rebooting...");
-  delay(OTA_REBOOT_DELAY_MS);
-  ESP.restart();
+
+  Serial.println("[OTA] Image flashed and verified, ready to boot v" + version);
+  otaInProgress = false;
   return true;
 }
 
-inline void checkForOTAUpdate()
+// Asks the backend whether a newer build exists and installs it if so.
+// Returns true when a verified image is staged (caller should reboot).
+inline bool checkForOTAUpdate()
 {
-  if (otaInProgress) return;
+  if (otaInProgress || !gsmReady) return false;
 
-  static unsigned long lastCheck = 0;
-  unsigned long now = millis();
-  if (now - lastCheck < OTA_CHECK_INTERVAL_MS) return;
-  lastCheck = now;
+  String url, version, sha256;
+  size_t size = 0;
 
-  if (!gsmReady) return;
+  if (!checkOTAUpdate(url, version, size, sha256))
+    return false;
 
-  String fwUrl, fwVersion;
-  size_t fwSize = 0;
-  if (checkOTAUpdate(fwUrl, fwVersion, fwSize))
-  {
-    Serial.println("[OTA] Update available: " + fwVersion);
-    performOTA(fwUrl, fwVersion, fwSize);
-  }
+  Serial.println("[OTA] Update available: v" + version);
+  return performOTA(url, version, size, sha256);
 }

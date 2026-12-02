@@ -2,6 +2,7 @@
 
 #include <functional>
 #include <HardwareSerial.h>
+#include <ArduinoJson.h>
 #include "firmware.h"
 #include "device_id.h"
 
@@ -13,6 +14,46 @@ extern HardwareSerial SerialGSM;
 inline String httpCmd(const String &cmd, unsigned long waitTime, bool exitOnOk = true);
 extern bool gsmReady;
 extern unsigned long lastGSMRetry;
+
+// ==================== Serial helpers ====================
+
+// Swallows modem output up to and including a terminating "OK\r\n".
+inline void consumeOK(unsigned long timeout_ms)
+{
+  unsigned long t = millis();
+  const char pattern[] = "OK\r\n";
+  int match = 0;
+  while (millis() - t < timeout_ms)
+  {
+    while (SerialGSM.available())
+    {
+      char c = SerialGSM.read();
+      if (c == pattern[match]) { match++; if (pattern[match] == 0) return; }
+      else { match = (c == pattern[0]) ? 1 : 0; }
+    }
+  }
+}
+
+// Swallows modem output up to either "OK\r\n" or "ERROR\r\n".
+inline void consumeOKorError(unsigned long timeout_ms)
+{
+  unsigned long t = millis();
+  String buf;
+  while (millis() - t < timeout_ms)
+  {
+    while (SerialGSM.available())
+    {
+      buf += (char)SerialGSM.read();
+      if (buf.endsWith("OK\r\n") || buf.endsWith("ERROR\r\n")) return;
+      if (buf.length() > 64) buf.remove(0, 32);
+    }
+  }
+}
+
+inline void drainSerial()
+{
+  while (SerialGSM.available()) { SerialGSM.read(); delay(1); }
+}
 
 inline void sendAT(const String &cmd, unsigned int waitTime = 2000)
 {
@@ -132,7 +173,7 @@ baud_found:
     delay(3000);
   }
 
-  sendAT("AT+CGDCONT=1,\"IP\",\"airtelgprs.com\"", 3000);
+  sendAT("AT+CGDCONT=1,\"IP\",\"" GSM_APN "\"", 3000);
   sendAT("AT+CGATT=1", 5000);
 
   Serial.println("[GSM] Activating PDP context...");
@@ -246,181 +287,208 @@ inline bool waitPrompt(unsigned long timeout)
 
 inline bool httpSetupSession();
 
-inline bool httpPost(const String &path, const String &payload, String *responseBody = nullptr)
+// ==================== HTTP response helpers ====================
+
+// Extracts the status code and body length from a "+HTTPACTION: <m>,<code>,<len>"
+// line. Returns false when no action line was seen at all (modem timed out).
+inline bool parseHttpAction(const String &resp, int &outCode, long &outLen)
 {
-  if (!gsmReady) return false;
+  outCode = 0;
+  outLen = 0;
 
-  String currentUrl = String(API_SERVER) + path;
+  int idx = resp.lastIndexOf("+HTTPACTION:");
+  if (idx < 0) return false;
 
-  for (int retry = 0; retry < 3; retry++)
-  {
-    for (int redirect = 0; redirect < 3; redirect++)
-    {
-      httpCmd("AT+HTTPPARA=\"CONTENT\",\"application/json\"", 200);
-      httpCmd("AT+HTTPPARA=\"REDIR\",1", 200);
+  int c1 = resp.indexOf(',', idx + 12);
+  if (c1 < 0) return false;
+  int c2 = resp.indexOf(',', c1 + 1);
+  if (c2 < 0) return false;
 
-      String urlResp = httpCmd("AT+HTTPPARA=\"URL\",\"" + currentUrl + "\"", 500);
-      if (urlResp.indexOf("ERROR") >= 0)
-      {
-        Serial.println("[HTTP] URL setup failed");
-        goto http_fail;
-      }
+  outCode = resp.substring(c1 + 1, c2).toInt();
 
-      while (SerialGSM.available()) SerialGSM.read();
-      SerialGSM.print("AT+HTTPDATA=");
-      SerialGSM.print(payload.length());
-      SerialGSM.println(",1000");
+  int c3 = resp.indexOf(',', c2 + 1);
+  int cr = resp.indexOf('\r', c2 + 1);
+  int end;
+  if (c3 > 0 && (cr < 0 || c3 < cr)) end = c3;
+  else if (cr > 0)                   end = cr;
+  else                               end = resp.length();
+  outLen = resp.substring(c2 + 1, end).toInt();
 
-      if (!waitPrompt(5000))
-      {
-        Serial.println("[HTTP] No prompt after HTTPDATA");
-        goto http_fail;
-      }
-
-      SerialGSM.println(payload);
-
-      {
-        String dataConfirm;
-        unsigned long t = millis();
-        while (millis() - t < 500)
-        {
-          while (SerialGSM.available())
-          {
-            char c = SerialGSM.read();
-            dataConfirm += c;
-            if (dataConfirm.endsWith("OK\r\n") || dataConfirm.endsWith("ERROR\r\n"))
-              goto data_done;
-          }
-        }
-        data_done: ;
-      }
-
-      String resp = httpActionCmd(1, 60000);
-
-      int code = 0;
-      int idx = resp.indexOf("+HTTPACTION:");
-      if (idx >= 0)
-      {
-        int c1 = resp.indexOf(',', idx + 12);
-        int c2 = resp.indexOf(',', c1 + 1);
-        if (c2 > 0)
-          code = resp.substring(c1 + 1, c2).toInt();
-      }
-
-      if (code >= 200 && code < 300)
-      {
-        if (responseBody != nullptr)
-        {
-          String readResp = httpCmd("AT+HTTPREAD=0,4096", 3000, false);
-          int rIdx = readResp.indexOf("+HTTPREAD:");
-          if (rIdx >= 0)
-          {
-            int nl = readResp.indexOf("\r\n", rIdx);
-            if (nl >= 0)
-            {
-              int endIdx = readResp.indexOf("\r\n+HTTPREAD: 0", nl + 2);
-              int okIdx = readResp.indexOf("\r\nOK\r\n", nl + 2);
-              int cut = -1;
-              if (endIdx >= 0 && okIdx >= 0) cut = (endIdx < okIdx) ? endIdx : okIdx;
-              else if (endIdx >= 0) cut = endIdx;
-              else if (okIdx >= 0) cut = okIdx;
-              if (cut >= 0)
-                *responseBody = readResp.substring(nl + 2, cut);
-            }
-          }
-        }
-        return true;
-      }
-
-      if (code >= 400 && code < 500)
-      {
-        Serial.println("[HTTP] Client error");
-        return false;
-      }
-
-      goto http_fail;
-    }
-
-    http_fail:
-    if (retry == 0) continue;
-    if (retry == 1)
-    {
-      if (!httpSetupSession()) { gsmReady = false; return false; }
-      continue;
-    }
-    break;
-  }
-
-  return false;
+  return true;
 }
 
-inline bool httpGet(const String &path, String *responseBody = nullptr)
+// Pulls a small text response body out of the modem buffer via AT+HTTPREAD.
+inline bool readHttpBody(String *responseBody, long bodyLen)
 {
-  if (!gsmReady) return false;
+  if (responseBody == nullptr) return true;
 
-  String currentUrl = String(API_SERVER) + path;
+  long want = (bodyLen > 0) ? bodyLen : 4096;
+  if (want > 4096) want = 4096;
 
-  for (int retry = 0; retry < 3; retry++)
+  String readResp = httpCmd("AT+HTTPREAD=0," + String(want), 3000, false);
+  int rIdx = readResp.indexOf("+HTTPREAD:");
+  if (rIdx < 0) return false;
+
+  int nl = readResp.indexOf("\r\n", rIdx);
+  if (nl < 0) return false;
+
+  int endIdx = readResp.indexOf("\r\n+HTTPREAD: 0", nl + 2);
+  int okIdx = readResp.indexOf("\r\nOK\r\n", nl + 2);
+  int cut = -1;
+  if (endIdx >= 0 && okIdx >= 0) cut = (endIdx < okIdx) ? endIdx : okIdx;
+  else if (endIdx >= 0) cut = endIdx;
+  else if (okIdx >= 0) cut = okIdx;
+  if (cut < 0) return false;
+
+  *responseBody = readResp.substring(nl + 2, cut);
+  return true;
+}
+
+// ==================== HTTP POST / GET ====================
+//
+// Attempt 1 reuses the live modem HTTP session. Attempts 2 and 3 tear the
+// session down and rebuild it after a short backoff, which is what recovers
+// the common "modem session wedged but PDP context still up" failure.
+//
+// A 4xx is a deliberate server-side rejection and is never retried; resending
+// a rejected payload only burns cellular data.
+
+// Outcome of an HTTP request.
+//
+// `status` is what lets a caller tell "the server rejected this payload" from
+// "the link is down" -- a distinction that matters, because tearing down the
+// modem in response to a 4xx produces an unbreakable reject/reinit loop.
+//
+// `bodyRead` is reported separately from `ok`: a request can be delivered and
+// acted on by the server while its response body fails to come back out of
+// the modem buffer. For a command poll that means a command was consumed and
+// lost, which the caller needs to know about but must not treat as a
+// transport failure.
+struct HttpResult
+{
+  bool ok = false;        // request completed with a 2xx
+  int  status = 0;        // HTTP status, or 0 if the request never completed
+  bool bodyRead = false;  // a response body was asked for and successfully read
+
+  explicit operator bool() const { return ok; }
+};
+
+inline HttpResult httpPost(const String &path, const String &payload, String *responseBody = nullptr)
+{
+  HttpResult res;
+  if (!gsmReady) return res;
+
+  const String url = String(API_SERVER) + path;
+
+  for (int attempt = 0; attempt < 3; attempt++)
   {
-    for (int redirect = 0; redirect < 3; redirect++)
+    if (attempt > 0)
     {
-      httpCmd("AT+HTTPPARA=\"REDIR\",1", 200);
-
-      String urlResp = httpCmd("AT+HTTPPARA=\"URL\",\"" + currentUrl + "\"", 500);
-      if (urlResp.indexOf("ERROR") >= 0) goto http_get_fail;
-
-      String resp = httpActionCmd(0, 30000);
-
-      int code = 0;
-      int idx = resp.indexOf("+HTTPACTION:");
-      if (idx >= 0)
-      {
-        int c1 = resp.indexOf(',', idx + 12);
-        int c2 = resp.indexOf(',', c1 + 1);
-        if (c2 > 0) code = resp.substring(c1 + 1, c2).toInt();
-      }
-
-      if (code >= 200 && code < 300)
-      {
-        if (responseBody != nullptr)
-        {
-          String readResp = httpCmd("AT+HTTPREAD=0,4096", 3000, false);
-          int rIdx = readResp.indexOf("+HTTPREAD:");
-          if (rIdx >= 0)
-          {
-            int nl = readResp.indexOf("\r\n", rIdx);
-            if (nl >= 0)
-            {
-              int endIdx = readResp.indexOf("\r\n+HTTPREAD: 0", nl + 2);
-              int okIdx = readResp.indexOf("\r\nOK\r\n", nl + 2);
-              int cut = -1;
-              if (endIdx >= 0 && okIdx >= 0) cut = (endIdx < okIdx) ? endIdx : okIdx;
-              else if (endIdx >= 0) cut = endIdx;
-              else if (okIdx >= 0) cut = okIdx;
-              if (cut >= 0)
-                *responseBody = readResp.substring(nl + 2, cut);
-            }
-          }
-        }
-        return true;
-      }
-
-      if (code >= 400 && code < 500) return false;
-
-      goto http_get_fail;
+      delay(attempt * 500);
+      if (!httpSetupSession()) { gsmReady = false; return res; }
     }
 
-    http_get_fail:
-    if (retry == 0) continue;
-    if (retry == 1)
+    httpCmd("AT+HTTPPARA=\"CONTENT\",\"application/json\"", 200);
+    httpCmd("AT+HTTPPARA=\"REDIR\",1", 200);
+
+    if (httpCmd("AT+HTTPPARA=\"URL\",\"" + url + "\"", 500).indexOf("ERROR") >= 0)
     {
-      if (!httpSetupSession()) { gsmReady = false; return false; }
+      Serial.println("[HTTP] URL setup failed");
       continue;
     }
-    break;
+
+    drainSerial();
+    SerialGSM.print("AT+HTTPDATA=");
+    SerialGSM.print(payload.length());
+    SerialGSM.println(",1000");
+
+    if (!waitPrompt(5000))
+    {
+      Serial.println("[HTTP] No prompt after HTTPDATA");
+      continue;
+    }
+
+    SerialGSM.println(payload);
+    consumeOKorError(500);
+
+    int code = 0;
+    long bodyLen = 0;
+    if (!parseHttpAction(httpActionCmd(1, 60000), code, bodyLen))
+    {
+      Serial.println("[HTTP] POST: no HTTPACTION response");
+      continue;
+    }
+
+    res.status = code;
+
+    if (code >= 200 && code < 300)
+    {
+      res.ok = true;
+      res.bodyRead = readHttpBody(responseBody, bodyLen);
+      if (responseBody != nullptr && !res.bodyRead)
+        Serial.printf("[HTTP] POST %s: delivered but response body unreadable\n", path.c_str());
+      return res;
+    }
+
+    if (code >= 400 && code < 500)
+    {
+      Serial.printf("[HTTP] POST %s rejected: %d\n", path.c_str(), code);
+      return res;
+    }
+
+    Serial.printf("[HTTP] POST failed: %d (attempt %d/3)\n", code, attempt + 1);
   }
 
-  return false;
+  return res;
+}
+
+inline HttpResult httpGet(const String &path, String *responseBody = nullptr)
+{
+  HttpResult res;
+  if (!gsmReady) return res;
+
+  const String url = String(API_SERVER) + path;
+
+  for (int attempt = 0; attempt < 3; attempt++)
+  {
+    if (attempt > 0)
+    {
+      delay(attempt * 500);
+      if (!httpSetupSession()) { gsmReady = false; return res; }
+    }
+
+    httpCmd("AT+HTTPPARA=\"REDIR\",1", 200);
+
+    if (httpCmd("AT+HTTPPARA=\"URL\",\"" + url + "\"", 500).indexOf("ERROR") >= 0)
+      continue;
+
+    int code = 0;
+    long bodyLen = 0;
+    if (!parseHttpAction(httpActionCmd(0, 30000), code, bodyLen))
+    {
+      Serial.println("[HTTP] GET: no HTTPACTION response");
+      continue;
+    }
+
+    res.status = code;
+
+    if (code >= 200 && code < 300)
+    {
+      res.ok = true;
+      res.bodyRead = readHttpBody(responseBody, bodyLen);
+      return res;
+    }
+
+    if (code >= 400 && code < 500)
+    {
+      Serial.printf("[HTTP] GET %s rejected: %d\n", path.c_str(), code);
+      return res;
+    }
+
+    Serial.printf("[HTTP] GET failed: %d (attempt %d/3)\n", code, attempt + 1);
+  }
+
+  return res;
 }
 
 // ==================== HTTP Session Helpers ====================
@@ -441,209 +509,228 @@ inline bool httpSetupSession()
   return true;
 }
 
-// ==================== Serial helpers ====================
+// ==================== Signal Quality / Network Clock ====================
 
-static void consumeOK(unsigned long timeout_ms)
+// Received signal strength in dBm, or 0 when unknown.
+// AT+CSQ reports a 0..31 scale (99 = not detectable); dBm = -113 + 2 * rssi.
+inline int gsmSignalDbm()
 {
-  unsigned long t = millis();
-  const char pattern[] = "OK\r\n";
-  int match = 0;
-  while (millis() - t < timeout_ms)
-  {
-    while (SerialGSM.available())
-    {
-      char c = SerialGSM.read();
-      if (c == pattern[match]) { match++; if (pattern[match] == 0) return; }
-      else { match = (c == pattern[0]) ? 1 : 0; }
-    }
-  }
+  if (!gsmReady) return 0;
+
+  drainSerial();
+  String resp = httpCmd("AT+CSQ", 1500);
+
+  int idx = resp.indexOf("+CSQ:");
+  if (idx < 0) return 0;
+
+  int comma = resp.indexOf(',', idx);
+  if (comma < 0) return 0;
+
+  int raw = resp.substring(idx + 5, comma).toInt();
+  if (raw < 0 || raw > 31) return 0;
+
+  return -113 + (2 * raw);
 }
 
-static void drainSerial()
+// Network clock as reported by AT+CCLK? ("yy/MM/dd,hh:mm:ss+zz"), or an empty
+// string when the modem has not acquired time from the network yet.
+inline String gsmNetworkTime()
 {
-  while (SerialGSM.available()) { SerialGSM.read(); delay(1); }
+  if (!gsmReady) return "";
+
+  drainSerial();
+  String resp = httpCmd("AT+CCLK?", 1500);
+
+  int q1 = resp.indexOf('"');
+  if (q1 < 0) return "";
+  int q2 = resp.indexOf('"', q1 + 1);
+  if (q2 < 0) return "";
+
+  return resp.substring(q1 + 1, q2);
 }
 
 // ==================== Streaming Binary Download ====================
-// Reads entire HTTP body via a single AT+HTTPREAD=0,total call, handling the
-// modem's multi-segment "+HTTPREAD: <len>" framing until a "+HTTPREAD: 0"
-// terminator. Feeds raw binary data to the callback without String buffering.
+// Issues a GET and feeds the response body to a callback without buffering it
+// in a String. The modem answers AT+HTTPREAD with multi-segment framing --
+// "+HTTPREAD: <len>\r\n<raw bytes>" repeated and closed by "+HTTPREAD: 0" --
+// so segment headers have to be picked out of the byte stream as it arrives.
+//
+// Returns the number of body bytes handed to the callback, or -1 when the
+// request itself failed. A short return means the transfer stalled midway; the
+// caller decides whether to retry that range or give up.
 
 typedef std::function<bool(uint8_t *data, size_t len, size_t totalWritten, size_t totalSize)> StreamCallback;
 
-inline bool gsmDownloadStream(const String &url, StreamCallback cb)
+inline long gsmHttpGetBody(const String &url, StreamCallback cb,
+                           unsigned long actionTimeout = 120000,
+                           unsigned long stallTimeout = 30000)
 {
-  if (!gsmReady) return false;
+  if (!gsmReady) return -1;
+  if (!httpSetupSession()) return -1;
 
-  if (!httpSetupSession()) return false;
-
-  if (httpCmd("AT+HTTPPARA=\"URL\",\"" + url + "\"", 500).indexOf("ERROR") >= 0) return false;
+  if (httpCmd("AT+HTTPPARA=\"URL\",\"" + url + "\"", 1000).indexOf("ERROR") >= 0)
+  {
+    Serial.println("[HTTP] Download URL rejected by modem");
+    return -1;
+  }
   httpCmd("AT+HTTPPARA=\"CONTENT\",\"application/octet-stream\"", 200);
 
-  String resp = httpActionCmd(0, 120000);
-
-  int code = 0, contentLen = 0;
-  int p = resp.indexOf("+HTTPACTION:");
-  if (p >= 0)
+  int code = 0;
+  long contentLen = 0;
+  if (!parseHttpAction(httpActionCmd(0, actionTimeout), code, contentLen))
   {
-    int c1 = resp.indexOf(',', p + 12);
-    int c2 = resp.indexOf(',', c1 + 1);
-    int c3 = resp.indexOf(',', c2 + 1);
-    if (c1 > 0 && c2 > 0)
-    {
-      code = resp.substring(c1 + 1, c2).toInt();
-      if (c3 > 0) contentLen = resp.substring(c2 + 1, c3).toInt();
-      else contentLen = resp.substring(c2 + 1).toInt();
-    }
+    Serial.println("[HTTP] Download: no HTTPACTION response");
+    return -1;
   }
-  if (code != 200 || contentLen <= 0) return false;
 
-  while (SerialGSM.available()) SerialGSM.read();
+  // 206 Partial Content is the expected reply to a ranged request.
+  if ((code != 200 && code != 206) || contentLen <= 0)
+  {
+    Serial.printf("[HTTP] Download rejected: code=%d len=%ld\n", code, contentLen);
+    return -1;
+  }
+
+  drainSerial();
   SerialGSM.print("AT+HTTPREAD=");
   SerialGSM.println(contentLen);
 
+  const char prefix[] = "+HTTPREAD: ";
+  const size_t prefixLen = sizeof(prefix) - 1;
+  const unsigned long HEADER_LINE_TIMEOUT = 5000;
+
+  uint8_t buf[1024];
+  size_t total = 0;
+  size_t pPos = 0;
+  size_t segRemain = 0;
+  bool moreSegments = true;
+  unsigned long last = millis();
+
+  while (total < (size_t)contentLen && moreSegments)
   {
-    size_t total = 0;
-    unsigned long last = millis();
-    const unsigned long STALL_TIMEOUT = 120000;
-    const unsigned long HEADER_LINE_TIMEOUT = 5000;
-
-    uint8_t buf[1024];
-    const char prefix[] = "+HTTPREAD: ";
-    size_t pPos = 0;
-    size_t segRemain = 0;
-    bool readingHeader = true;
-
-    while (total < (size_t)contentLen)
+    if (millis() - last > stallTimeout)
     {
-      if (millis() - last > STALL_TIMEOUT)
-      {
-        Serial.printf("[HTTP] Stream stalled at %u/%d bytes\n",
-                       (unsigned)total, contentLen);
-        return false;
-      }
-
-      if (segRemain > 0)
-      {
-        size_t want = segRemain > sizeof(buf) ? sizeof(buf) : segRemain;
-        size_t got = SerialGSM.readBytes(buf, want);
-        if (got > 0)
-        {
-          last = millis();
-          if (!cb(buf, got, total, contentLen)) return false;
-          segRemain -= got;
-          total += got;
-        }
-        continue;
-      }
-
-      if (readingHeader && SerialGSM.available())
-      {
-        char c = SerialGSM.read();
-        last = millis();
-
-        if (c == prefix[pPos])
-        {
-          pPos++;
-          if (pPos == strlen(prefix))
-          {
-            pPos = 0;
-
-            String line;
-            unsigned long ls = millis();
-            bool gotNL = false;
-            while (millis() - ls < HEADER_LINE_TIMEOUT)
-            {
-              if (SerialGSM.available())
-              {
-                c = SerialGSM.read();
-                last = millis();
-                ls = millis();
-                if (c == '\n') { gotNL = true; break; }
-                line += c;
-              }
-            }
-            if (!gotNL) return false;
-
-            int comma = line.indexOf(',');
-            String ns = (comma >= 0) ? line.substring(0, comma) : line;
-            ns.trim();
-            bool numeric = ns.length() > 0;
-            for (size_t i = 0; i < ns.length() && numeric; i++)
-              if (!isDigit(ns[i])) numeric = false;
-            if (!numeric) return false;
-
-            size_t segLen = (size_t)ns.toInt();
-            if (segLen == 0)
-              readingHeader = false;
-            else
-              segRemain = segLen;
-          }
-        }
-        else
-        {
-          pPos = (c == prefix[0]) ? 1 : 0;
-        }
-      }
+      Serial.printf("[HTTP] Stream stalled at %u/%ld bytes\n", (unsigned)total, contentLen);
+      break;
     }
 
-    consumeOK(3000);
-    return true;
+    // Inside a segment: pass raw bytes straight through to the consumer.
+    if (segRemain > 0)
+    {
+      size_t want = segRemain > sizeof(buf) ? sizeof(buf) : segRemain;
+      size_t got = SerialGSM.readBytes(buf, want);
+      if (got > 0)
+      {
+        last = millis();
+        if (!cb(buf, got, total, (size_t)contentLen))
+        {
+          Serial.println("[HTTP] Download aborted by consumer");
+          return (long)total;
+        }
+        segRemain -= got;
+        total += got;
+      }
+      continue;
+    }
+
+    // Between segments: scan for the next "+HTTPREAD: <len>" header.
+    if (!SerialGSM.available()) continue;
+
+    char c = SerialGSM.read();
+    last = millis();
+
+    if (c != prefix[pPos])
+    {
+      pPos = (c == prefix[0]) ? 1 : 0;
+      continue;
+    }
+
+    if (++pPos < prefixLen) continue;
+    pPos = 0;
+
+    String line;
+    unsigned long ls = millis();
+    bool gotNL = false;
+    while (millis() - ls < HEADER_LINE_TIMEOUT)
+    {
+      if (!SerialGSM.available()) continue;
+      c = SerialGSM.read();
+      last = millis();
+      ls = millis();
+      if (c == '\n') { gotNL = true; break; }
+      line += c;
+    }
+    if (!gotNL)
+    {
+      Serial.println("[HTTP] Segment header timed out");
+      break;
+    }
+
+    int comma = line.indexOf(',');
+    String ns = (comma >= 0) ? line.substring(0, comma) : line;
+    ns.trim();
+
+    bool numeric = ns.length() > 0;
+    for (size_t i = 0; i < ns.length() && numeric; i++)
+      if (!isDigit(ns[i])) numeric = false;
+    if (!numeric)
+    {
+      Serial.println("[HTTP] Malformed segment header: " + ns);
+      break;
+    }
+
+    size_t segLen = (size_t)ns.toInt();
+    if (segLen == 0) moreSegments = false;   // "+HTTPREAD: 0" terminator
+    else segRemain = segLen;
   }
+
+  consumeOK(3000);
+  return (long)total;
 }
 
 // ==================== OTA Check ====================
 
-inline bool checkOTAUpdate(String &outUrl, String &outVersion, size_t &outSize)
+// Queries /api/iot/firmware/check. Returns true when the backend is offering a
+// newer build, filling in the download URL, version, size and expected digest.
+inline bool checkOTAUpdate(String &outUrl, String &outVersion, size_t &outSize, String &outSha256)
 {
   if (!gsmReady) return false;
 
-  String payload = "{";
-  payload += "\"device_id\":\"" + deviceID + "\",";
-  payload += "\"current_version\":\"" FW_VERSION "\",";
-  payload += "\"channel\":\"" FW_CHANNEL "\"";
-  payload += "}";
+  JsonDocument req;
+  req["device_id"] = deviceID;
+  req["current_version"] = FW_VERSION;
+  req["channel"] = FW_CHANNEL;
+
+  String payload;
+  serializeJson(req, payload);
 
   String response;
-  if (!httpPost(API_FW_CHECK_PATH, payload, &response))
+  HttpResult res = httpPost(API_FW_CHECK_PATH, payload, &response);
+  if (!res.ok || !res.bodyRead)
     return false;
 
-  if (response.indexOf("\"update_available\":true") < 0)
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, response);
+  if (err)
+  {
+    Serial.printf("[OTA] check response unparseable: %s\n", err.c_str());
+    return false;
+  }
+
+  if (!(doc["update_available"] | false))
     return false;
 
-  int urlStart = response.indexOf("\"firmware_url\":\"") + 16;
-  int urlEnd = response.indexOf("\"", urlStart);
-  if (urlStart < 16 || urlEnd < 0) return false;
-  outUrl = response.substring(urlStart, urlEnd);
+  outUrl     = String((const char *)(doc["firmware_url"] | ""));
+  outVersion = String((const char *)(doc["version"]      | ""));
+  outSize    = (size_t)(doc["size"] | 0UL);
+  outSha256  = String((const char *)(doc["sha256"]       | ""));
 
-  int verStart = response.indexOf("\"version\":\"") + 11;
-  int verEnd = response.indexOf("\"", verStart);
-  if (verStart < 11 || verEnd < 0) return false;
-  outVersion = response.substring(verStart, verEnd);
-
-  Serial.printf("[OTA] check response: \"%s\"\n", response.c_str());
-
-  int sizeColon = response.indexOf("\"size\":");
-  if (sizeColon >= 0)
+  if (outUrl.length() == 0 || outVersion.length() == 0 || outSize == 0)
   {
-    int p = sizeColon + 7;
-    while (p < (int)response.length() && (response.charAt(p) == ' ' || response.charAt(p) == '\t')) p++;
-    int sizeEnd = p;
-    while (sizeEnd < (int)response.length() && isDigit(response.charAt(sizeEnd))) sizeEnd++;
-    if (sizeEnd > p)
-      outSize = (size_t)response.substring(p, sizeEnd).toInt();
-    else
-    {
-      outSize = 0;
-      Serial.println("[OTA] WARNING: no size digits found after \"size\":");
-    }
-  }
-  else
-  {
-    outSize = 0;
-    Serial.println("[OTA] WARNING: \"size\": not found in response!");
+    Serial.println("[OTA] Update offered with incomplete details -- ignored");
+    return false;
   }
 
+  Serial.printf("[OTA] Update offered: v%s (%u bytes)\n", outVersion.c_str(), (unsigned)outSize);
   return true;
 }
 
@@ -651,12 +738,14 @@ inline void reportFirmwareStatus(const String &status, const String &detail)
 {
   if (!gsmReady) return;
 
-  String payload = "{";
-  payload += "\"device_id\":\"" + deviceID + "\",";
-  payload += "\"current_version\":\"" FW_VERSION "\",";
-  payload += "\"status\":\"" + status + "\",";
-  payload += "\"detail\":\"" + detail + "\"";
-  payload += "}";
+  JsonDocument doc;
+  doc["device_id"] = deviceID;
+  doc["current_version"] = FW_VERSION;
+  doc["status"] = status;
+  doc["detail"] = detail;
+
+  String payload;
+  serializeJson(doc, payload);
 
   httpPost(API_FW_STATUS_PATH, payload, nullptr);
 }
