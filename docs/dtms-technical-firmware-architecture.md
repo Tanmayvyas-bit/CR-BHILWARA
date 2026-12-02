@@ -19,7 +19,7 @@ flowchart LR
 | Function | ESP32 pins | Settings |
 |---|---|---|
 | PZEM bus (UART2) | RX 16, TX 17 | 9600 baud. All 4 meters share the bus, addressed 0x01 (R), 0x02 (Y), 0x03 (B), 0x04 (neutral) |
-| Modem (UART1) | RX 27, TX 26 | 921600 baud (falls back to 115200 and upgrades), 16 KB RX buffer |
+| Modem (UART1) | RX 25, TX 26 | 921600 baud (falls back to 115200 and upgrades), 16 KB RX buffer |
 | Serial console | USB | 115200 baud |
 
 Current, power and energy are multiplied by `CT_RATIO` (40, in `data_types.h`) for the current transformers.

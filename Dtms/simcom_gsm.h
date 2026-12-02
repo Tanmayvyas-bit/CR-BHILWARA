@@ -7,8 +7,8 @@
 #include "device_id.h"
 #include "watchdog.h"
 
-#define GSM_RX 27
-#define GSM_TX 26
+#define GSM_RX 25   // ESP32 RX <- modem TX
+#define GSM_TX 26   // ESP32 TX -> modem RX
 
 extern HardwareSerial SerialGSM;
 
