@@ -42,7 +42,9 @@ Current, power and energy are multiplied by `CT_RATIO` (40, in `data_types.h`) f
 1. Arm the task watchdog (section 8).
 2. Load persistent state from NVS: boot counter and energy offsets.
 3. Read all four meters once, so `S` on the console shows readings while the modem starts.
-4. Bring up the modem: find the baud rate, check the SIM, wait for network registration (up to about 100 s), activate the data connection, start the HTTP service.
+4. Bring up the modem: find the baud rate, wait for the SIM, wait for network registration (up to about 100 s), activate the data connection, start the HTTP service.
+
+When the power supply is switched on, the ESP32 and the modem start together, and the A7677S needs roughly 10-20 s before it answers. So the first bring-up keeps probing at 921600 and 115200 baud for up to 30 s (`GSM_BOOT_TIMEOUT_MS`), reopening the port at each rate, and waits up to 20 s for the SIM. A USB serial monitor hides this: opening the port resets the ESP32 long after the modem has booted.
 
 If the modem fails, the device keeps reading meters and retries the modem every 30 s.
 

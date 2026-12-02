@@ -42,6 +42,13 @@ struct FakeModem
   bool offerUpdate = false;            // /api/iot/firmware/check offers `image`
   std::deque<std::string> commands;    // queued command JSON for the poll route
 
+  // Modem power-on behaviour. Until `readyAtS` (simulated seconds since power
+  // on) the modem ignores everything. After that it only understands commands
+  // sent at `modemBaud`; at any other rate it sees garbage and stays silent.
+  double readyAtS = 0;
+  unsigned long modemBaud = 921600;
+  int atCount = 0;                     // AT commands the modem answered
+
   // Link behaviour
   unsigned long latencyMs = 3000;      // AT+HTTPACTION round trip
   bool reportZeroLength = false;       // "+HTTPACTION: m,200,0" for small bodies
@@ -86,6 +93,17 @@ struct FakeModem
   void handle(HardwareSerial &s, const std::string &cmd)
   {
     const double t = g_vt_us / 1e6;
+
+    if (t < readyAtS || s.baud != modemBaud) return;   // still booting, or wrong baud
+    atCount++;
+
+    // A7677S: AT+IPREX changes (and saves) the baud rate after replying OK.
+    if (cmd.rfind("AT+IPREX=", 0) == 0)
+    {
+      s.queue("OK\r\n", 5);
+      modemBaud = strtoul(cmd.c_str() + 9, nullptr, 10);
+      return;
+    }
 
     // The line after AT+HTTPDATA is the POST payload.
     if (awaitingPayload)
@@ -425,6 +443,43 @@ static void test_no_terminator_replies()
   check(gaps(modem.dataStarts, 30).avg < 10.3, "telemetry still averages 10 s");
 }
 
+// --- Modem start-up -----------------------------------------------------------
+
+// Power supply switched on: ESP32 and modem start together, and the modem
+// needs ~18 s before it answers. (With a USB serial monitor, opening the port
+// resets the ESP32 long after the modem has booted, which hid this.)
+static void test_modem_slow_boot()
+{
+  modem.readyAtS = 18;
+  boot();
+  check(gsmReady, "modem found during start-up although it took 18 s to boot");
+  runFor(60);
+  check(modem.dataStarts.size() >= 4, "telemetry flowing within a minute ("
+                                      + std::to_string(modem.dataStarts.size()) + " sends)");
+}
+
+// Modem slower than the start-up wait: the 30 s retries must still find it.
+static void test_modem_found_by_retry()
+{
+  modem.readyAtS = 50;
+  boot();
+  check(!gsmReady, "start-up gives up while the modem is still off");
+  runFor(120);
+  check(gsmReady, "a later retry finds the modem at 921600 baud");
+  check(!modem.dataStarts.empty(), "telemetry starts after the retry");
+}
+
+// Modem still at its factory 115200 baud: found, then switched to 921600.
+static void test_modem_at_115200()
+{
+  modem.modemBaud = 115200;
+  boot();
+  check(gsmReady, "modem found at 115200 baud");
+  check(modem.modemBaud == 921600 && SerialGSM.baud == 921600, "modem and ESP32 both moved to 921600");
+  runFor(30);
+  check(!modem.dataStarts.empty(), "telemetry works after the baud change");
+}
+
 // --- Watchdog -----------------------------------------------------------------
 
 static void test_watchdog()
@@ -465,6 +520,9 @@ static const Test TESTS[] = {
   { "slow_network_not_starved", test_slow_network_not_starved },
   { "zero_length_replies",      test_zero_length_replies },
   { "no_terminator_replies",    test_no_terminator_replies },
+  { "modem_slow_boot",          test_modem_slow_boot },
+  { "modem_found_by_retry",     test_modem_found_by_retry },
+  { "modem_at_115200",          test_modem_at_115200 },
   { "watchdog",                 test_watchdog },
 };
 

@@ -153,9 +153,11 @@ class HardwareSerial : public Stream {
   bool quiet = false;   // suppress console output
   using Print::write;
 
+  unsigned long baud = 0;   // rate the port is open at, 0 when closed
+
   HardwareSerial(int p = 0) : port(p) {}
-  void begin(unsigned long, uint32_t = SERIAL_8N1, int8_t = -1, int8_t = -1) {}
-  void end() {}
+  void begin(unsigned long b, uint32_t = SERIAL_8N1, int8_t = -1, int8_t = -1) { baud = b; }
+  void end() { baud = 0; rx.clear(); line.clear(); }
   void flush() {}
   void setRxBufferSize(size_t) {}
   int available() override {

@@ -103,72 +103,128 @@ inline void sendAT(const String &cmd, unsigned int waitTime = 2000)
 done:;
 }
 
+// How long initGSM() waits for the modem to answer AT on the first call after
+// power-on. The ESP32 boots in under a second, but the A7677S needs roughly
+// 10-20 s after power is applied before it answers.
+#ifndef GSM_BOOT_TIMEOUT_MS
+#define GSM_BOOT_TIMEOUT_MS 30000UL
+#endif
+
+// How long to wait for the SIM after the modem answers. The SIM is often not
+// ready for a few seconds after the modem itself is.
+#ifndef GSM_SIM_TIMEOUT_MS
+#define GSM_SIM_TIMEOUT_MS 20000UL
+#endif
+
+// (Re)opens the modem UART at `baud`. The RX buffer size has to be set before
+// begin() each time.
+inline void openGsmPort(unsigned long baud)
+{
+  SerialGSM.end();
+  delay(20);
+  SerialGSM.setRxBufferSize(16384);
+  SerialGSM.begin(baud, SERIAL_8N1, GSM_RX, GSM_TX);
+  delay(50);
+  drainSerial();
+}
+
+// Sends AT and waits up to `waitMs` for OK.
+inline bool probeAT(unsigned long waitMs)
+{
+  drainSerial();
+  SerialGSM.println("AT");
+  String r;
+  unsigned long t = millis();
+  while (millis() - t < waitMs)
+  {
+    while (SerialGSM.available()) r += (char)SerialGSM.read();
+    if (r.indexOf("OK") >= 0) return true;
+  }
+  return false;
+}
+
+// Finds the modem's baud rate, trying 921600 and 115200 in turn until it
+// answers or `budgetMs` runs out. Returns the baud rate, or 0.
+//
+// The port is reopened at each rate on every try. The old code reopened it
+// only when switching to 115200 and never switched back, so once a first
+// attempt had failed (modem still booting), every later retry probed at
+// 115200 while the modem listened at 921600, and the board never came online.
+inline unsigned long findModemBaud(unsigned long budgetMs)
+{
+  const unsigned long bauds[] = { 921600, 115200 };
+  const unsigned long start = millis();
+
+  for (;;)
+  {
+    for (unsigned long baud : bauds)
+    {
+      openGsmPort(baud);
+      if (probeAT(700) || probeAT(700)) return baud;
+    }
+    watchdogFeed();
+    if (millis() - start >= budgetMs) return 0;
+    Serial.println("[GSM] No answer yet, modem may still be starting...");
+    delay(500);
+  }
+}
+
 inline bool initGSM()
 {
+  // The first call after power-on waits for the modem to boot. Later calls
+  // (retries every 30 s) come long after it is powered, so a short wait is
+  // enough and the meters are not left unread for long.
+  static bool firstCall = true;
+  const unsigned long budget = firstCall ? GSM_BOOT_TIMEOUT_MS : 6000UL;
+  firstCall = false;
+
   Serial.println("[GSM] Initializing A7677S...");
-  delay(500);
 
+  unsigned long baud = findModemBaud(budget);
+  if (baud == 0)
   {
-    const int baudTable[] = { 921600, 115200 };
-    int activeBaud = 0;
-
-    for (int b = 0; b < 2; b++)
-    {
-      if (b > 0)
-      {
-        Serial.printf("[GSM] Retrying at %d baud...\n", baudTable[b]);
-        SerialGSM.end(); delay(100);
-        SerialGSM.begin(baudTable[b], SERIAL_8N1, GSM_RX, GSM_TX);
-        delay(200);
-      }
-      while (SerialGSM.available()) SerialGSM.read();
-      for (int i = 0; i < 3; i++)
-      {
-        SerialGSM.println("AT");
-        String r;
-        unsigned long t = millis();
-        while (millis() - t < 2000)
-        {
-          while (SerialGSM.available())
-          {
-            char c = SerialGSM.read(); r += c;
-          }
-        }
-        if (r.indexOf("OK") >= 0) { activeBaud = baudTable[b]; goto baud_found; }
-        delay(500);
-      }
-    }
-    Serial.println("[GSM] Module not responding!");
+    Serial.printf("[GSM] Module not responding at 921600 or 115200 baud (waited %lu s). "
+                  "Check power and wiring (ESP32 RX %d <- modem TX, ESP32 TX %d -> modem RX).\n",
+                  budget / 1000UL, GSM_RX, GSM_TX);
     return false;
+  }
+  Serial.printf("[GSM] Module found at %lu baud\n", baud);
 
-baud_found:
-    Serial.printf("[GSM] Module found at %d baud\n", activeBaud);
-    if (activeBaud == 115200)
+  if (baud != 921600)
+  {
+    // Switch the modem to 921600 (it saves the setting) and follow it. If it
+    // does not answer at the new rate, carry on at the old one.
+    sendAT("AT+IPREX=921600", 1000);
+    SerialGSM.flush();
+    openGsmPort(921600);
+    if (probeAT(700) || probeAT(700))
     {
-      sendAT("AT+IPREX=921600", 1000);
-      delay(100); SerialGSM.flush(); SerialGSM.end(); delay(100);
-      SerialGSM.begin(921600, SERIAL_8N1, GSM_RX, GSM_TX);
-      delay(200);
       Serial.println("[GSM] Upgraded to 921600 baud");
     }
-    while (SerialGSM.available()) SerialGSM.read();
+    else
+    {
+      Serial.println("[GSM] No answer at 921600, staying at 115200");
+      openGsmPort(115200);
+    }
   }
 
-  SerialGSM.println("AT+CPIN?");
+  // Wait for the SIM.
   {
     String cpinResp;
+    bool simReady = false;
     unsigned long t = millis();
-    while (millis() - t < 5000)
+    while (millis() - t < GSM_SIM_TIMEOUT_MS)
     {
-      while (SerialGSM.available())
-      {
-        char c = SerialGSM.read();
-        cpinResp += c;
-      }
+      watchdogFeed();
+      cpinResp = httpCmd("AT+CPIN?", 1000);
+      if (cpinResp.indexOf("+CPIN: READY") >= 0) { simReady = true; break; }
+      delay(1000);
     }
-    if (cpinResp.indexOf("+CPIN: READY") < 0)
+    if (!simReady)
     {
-      Serial.println("[GSM] No SIM detected!");
+      cpinResp.trim();
+      Serial.println("[GSM] SIM not ready after " + String(GSM_SIM_TIMEOUT_MS / 1000UL)
+                     + " s. Last reply: " + cpinResp);
       return false;
     }
   }
