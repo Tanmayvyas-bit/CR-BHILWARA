@@ -5,6 +5,7 @@
 #include <ArduinoJson.h>
 #include "firmware.h"
 #include "device_id.h"
+#include "watchdog.h"
 
 #define GSM_RX 27
 #define GSM_TX 26
@@ -177,6 +178,7 @@ baud_found:
   Serial.println("[GSM] Checking network...");
   for (int r = 0; r < 20; r++)
   {
+    watchdogFeed();   // registration can take up to ~100 s
     while (SerialGSM.available()) SerialGSM.read();
     SerialGSM.println("AT+CREG?");
     String resp;
@@ -208,6 +210,7 @@ baud_found:
   Serial.println("[GSM] Activating PDP context...");
   for (int r = 0; r < 5; r++)
   {
+    watchdogFeed();   // each attempt can take ~18 s
     sendAT("AT+CGACT=1,1", 15000);
     while (SerialGSM.available()) SerialGSM.read();
     SerialGSM.println("AT+CGACT?");
@@ -274,8 +277,13 @@ inline String httpActionCmd(int method, unsigned long timeout)
   unsigned long start = millis();
   String resp;
   int actionIdx = -1;
+  unsigned long lastFeed = millis();
   while (millis() - start < timeout)
   {
+    // The server round trip can take up to `timeout` (60-120 s), longer than
+    // the watchdog allows, so keep it fed while waiting.
+    if (millis() - lastFeed > 5000) { watchdogFeed(); lastFeed = millis(); }
+
     while (SerialGSM.available())
     {
       char c = SerialGSM.read();

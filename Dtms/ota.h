@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 #include <Update.h>
+#include <Preferences.h>
 #include <mbedtls/md.h>
 #include "simcom_gsm.h"
 #include "device_id.h"
@@ -112,6 +113,25 @@ struct Sha256Stream
   ~Sha256Stream() { cancel(); }
 };
 
+// SHA-256 of the last image installed over the air, kept in NVS. Used by
+// checkForOTAUpdate() to avoid reinstalling the same image forever.
+inline String lastInstalledSha()
+{
+  Preferences p;
+  if (!p.begin("dtms-ota", true)) return "";   // namespace not created yet
+  String sha = p.getString("sha", "");
+  p.end();
+  return sha;
+}
+
+inline void rememberInstalledSha(const String &sha)
+{
+  Preferences p;
+  if (!p.begin("dtms-ota", false)) return;
+  p.putString("sha", sha);
+  p.end();
+}
+
 // Owns the chunk buffer so every return path frees it.
 struct ChunkBuffer
 {
@@ -205,6 +225,10 @@ inline bool performOTAAttempt(const String &fwUrl, const String &version,
 
   while (written < totalSize)
   {
+    // The whole download takes minutes; each chunk is well within the
+    // watchdog timeout.
+    watchdogFeed();
+
     if (millis() - startedAt > OTA_TOTAL_TIMEOUT_MS)
     {
       failReasonOut = "timed out at " + String((unsigned long)written) + "/" + String((unsigned long)totalSize);
@@ -369,6 +393,10 @@ inline bool performOTA(const String &fwUrl, const String &version,
     failReason = "";
     if (performOTAAttempt(fwUrl, version, totalSize, expectedSha256, failReason))
     {
+      String sha = expectedSha256;
+      sha.toLowerCase();
+      rememberInstalledSha(sha);
+
       otaStatus = "Completed";
       reportFirmwareStatus("success", version);
       otaInProgress = false;
@@ -392,6 +420,14 @@ inline bool performOTA(const String &fwUrl, const String &version,
 
 // Asks the backend whether a newer build exists and installs it if so.
 // Returns true when a verified image is staged (caller should reboot).
+//
+// The server decides "newer" by comparing version labels. If a build was
+// uploaded with a label higher than the FW_VERSION compiled into it, every
+// board would install it, reboot, still report the lower version, and
+// install it again on the next check, forever. To stop that, this check
+// skips an image whose SHA-256 matches the last image installed over the
+// air. Commands pushed from the website bypass this check, so a deliberate
+// reinstall still works.
 inline bool checkForOTAUpdate()
 {
   if (otaInProgress || !gsmReady) return false;
@@ -401,6 +437,15 @@ inline bool checkForOTAUpdate()
 
   if (!checkOTAUpdate(url, version, size, sha256))
     return false;
+
+  String sha = sha256;
+  sha.toLowerCase();
+  if (sha.length() == 64 && sha == lastInstalledSha())
+  {
+    Serial.println("[OTA] Server offers v" + version + ", but that exact image is already installed "
+                   "(it reports v" FW_VERSION "). Its FW_VERSION was not raised before upload -- skipping.");
+    return false;
+  }
 
   Serial.println("[OTA] Update available: v" + version);
   return performOTA(url, version, size, sha256);

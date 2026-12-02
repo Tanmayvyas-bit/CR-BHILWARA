@@ -4,7 +4,10 @@
 // SIMCom A7677S modem (UART1). No display: status is on the serial console
 // (type H for commands).
 
-#define FW_VERSION "2.1.0"
+// Raise this before every build you upload. Boards install any stable build
+// with a higher version on their 6-hourly check, and a build whose version
+// is lower than its label on the website would be reinstalled forever.
+#define FW_VERSION "2.2.0"
 
 #include <esp_system.h>
 #include <Preferences.h>
@@ -582,7 +585,8 @@ void printStatus()
   Serial.printf("Boot count: %lu (last reset: %s)\n",
                 (unsigned long)bootCount, resetReasonName());
   Serial.printf("Uptime    : %lu s\n", millis() / 1000UL);
-  Serial.printf("Free heap : %u bytes\n", ESP.getFreeHeap());
+  Serial.printf("Free heap : %u bytes (largest block %u)\n",
+                (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
 
   Serial.print("Last send : ");
   if (lastSend) Serial.printf("%lu s ago\n", (millis() - lastSend) / 1000UL);
@@ -692,6 +696,10 @@ void setup()
 {
   Serial.begin(115200);
 
+  // Armed first, so a hang anywhere in start-up (modem bring-up included)
+  // also ends in a reboot.
+  watchdogBegin();
+
   deviceID = getDeviceID();
   loadPersistentState();
   setupOTA();
@@ -731,6 +739,8 @@ void setup()
 
 void loop()
 {
+  watchdogFeed();
+
   unsigned long now = millis();
 
   handleSerial();

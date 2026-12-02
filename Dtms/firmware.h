@@ -1,7 +1,9 @@
 #pragma once
 
+// The real version is set at the top of Dtms.ino. This fallback only applies
+// if a file includes firmware.h without it.
 #ifndef FW_VERSION
-#define FW_VERSION          "1.0.0"
+#define FW_VERSION          "0.0.0"
 #endif
 #define FW_CHANNEL          "stable"
 
