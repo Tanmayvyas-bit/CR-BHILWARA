@@ -533,7 +533,14 @@ inline int gsmSignalDbm()
 }
 
 // Network clock as reported by AT+CCLK? ("yy/MM/dd,hh:mm:ss+zz"), or an empty
-// string when the modem has not acquired time from the network yet.
+// string when the modem has not acquired real time from the network.
+//
+// A modem that never received an NITZ time sync does not error on AT+CCLK? --
+// it answers with its power-on default, "70/01/01,00:00:xx+00" (1 Jan 1970,
+// seconds since boot). That is a well-formed, quoted response, so a caller
+// checking only for a non-empty string treats it as a successful sync. The
+// year is checked here so that default is reported as "no time" rather than
+// as a plausible-looking clock reading.
 inline String gsmNetworkTime()
 {
   if (!gsmReady) return "";
@@ -546,7 +553,15 @@ inline String gsmNetworkTime()
   int q2 = resp.indexOf('"', q1 + 1);
   if (q2 < 0) return "";
 
-  return resp.substring(q1 + 1, q2);
+  String clock = resp.substring(q1 + 1, q2);
+
+  // "yy/MM/dd,..." -- two digits of year at the front.
+  if (clock.length() < 2) return "";
+  int year = clock.substring(0, 2).toInt();
+  if (year < 24)   // modem never synced; this is the 1970 power-on default
+    return "";
+
+  return clock;
 }
 
 // ==================== Streaming Binary Download ====================
