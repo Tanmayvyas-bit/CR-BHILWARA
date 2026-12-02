@@ -48,11 +48,6 @@ extern String otaStatus;
 #define OTA_TOTAL_TIMEOUT_MS 2700000UL   // 45 min
 #endif
 
-// Optional progress hook for a display or status LED. Called between chunks
-// only, never while the modem is streaming. May be null.
-typedef void (*OtaProgressFn)(int pct, const char *phase);
-extern OtaProgressFn otaProgressCb;
-
 inline void setupOTA()
 {
   otaInProgress = false;
@@ -159,8 +154,8 @@ struct ChunkBuffer
 // erase or write disables the ESP32's instruction cache, which also stops the
 // UART interrupt from running, and the UART's 128-byte hardware FIFO
 // overflows within about 1.4 ms at 921600 baud. The callback was also slower
-// than the line (flash, SHA, serial printing and I2C LCD updates per
-// percent), so the 16 KB RX buffer could fill up on top of that.
+// than the line (flash, SHA and serial printing), so the 16 KB RX buffer
+// could fill up on top of that.
 //
 // The fix is to keep the streaming phase to a plain memcpy: collect the whole
 // chunk in RAM, check that its length and framing are intact, and only then
@@ -239,7 +234,7 @@ inline bool performOTAAttempt(const String &fwUrl, const String &version,
     const size_t remaining = totalSize - written;
     const size_t want = (remaining < chunk.capacity) ? remaining : chunk.capacity;
 
-    // Streaming phase: copy into RAM only. No flash, no printing, no LCD.
+    // Streaming phase: copy into RAM only. No flash writes, no printing.
     size_t filled = 0;
     size_t received = 0;
     long declared = 0;
@@ -302,7 +297,6 @@ inline bool performOTAAttempt(const String &fwUrl, const String &version,
     otaStatus = String(pct) + "%";
     Serial.printf("[OTA] %d%% (%u/%u KB)\n", pct,
                   (unsigned)(written / 1024), (unsigned)(totalSize / 1024));
-    if (otaProgressCb) otaProgressCb(pct, "DOWNLOAD");
   }
 
   Serial.printf("[OTA] Download complete in %lu s, %d chunk re-fetch(es)\n",
@@ -320,7 +314,6 @@ inline bool performOTAAttempt(const String &fwUrl, const String &version,
     Serial.println("[OTA]   actual  : " + actual);
     failReasonOut = "sha256 mismatch";
     Update.abort();
-    if (otaProgressCb) otaProgressCb(100, "FAILED");
     return false;
   }
   Serial.println("[OTA] SHA-256 verified");
@@ -330,12 +323,10 @@ inline bool performOTAAttempt(const String &fwUrl, const String &version,
     failReasonOut = "finalize failed (err " + String(Update.getError()) + ")";
     Serial.println("[OTA] " + failReasonOut);
     Update.abort();
-    if (otaProgressCb) otaProgressCb(100, "FAILED");
     return false;
   }
 
   Serial.println("[OTA] Image flashed and ready to boot v" + version);
-  if (otaProgressCb) otaProgressCb(100, "DONE");
   return true;
 }
 

@@ -738,8 +738,8 @@ inline const char *rangeReadStatusName(RangeReadStatus s)
 // Reads one ranged GET on the current session.
 //
 // The callback must be cheap. It runs while the modem is streaming at full
-// UART speed, so anything slow here (flash writes, LCD updates, serial
-// printing) lets the RX buffer overflow and drops bytes. The OTA code copies
+// UART speed, so anything slow here (flash writes, serial printing) lets the
+// RX buffer overflow and drops bytes. The OTA code copies
 // into RAM only and does its flash work after this returns.
 //
 // `contentLenOut` receives the body length the server declared, so the

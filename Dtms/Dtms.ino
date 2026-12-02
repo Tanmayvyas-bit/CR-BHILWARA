@@ -1,8 +1,8 @@
 // Chetrika Rayz DTMS -- 3-phase energy monitor with GSM telemetry and OTA.
 //
 // Hardware: ESP32 + 4x PZEM-004T v3 on one addressed Modbus bus (UART2),
-// SIMCom A7677S modem (UART1). No display: status is on the serial console
-// (type H for commands).
+// SIMCom A7677S modem (UART1). Status is on the serial console (type H for
+// commands).
 
 // Raise this before every build you upload. Boards install any stable build
 // with a higher version on their 6-hourly check, and a build whose version
@@ -171,9 +171,6 @@ const char *resetReasonName()
   }
 }
 
-// ota.h requires this hook. There is no display, and ota.h already prints
-// progress to serial, so it stays unset.
-OtaProgressFn otaProgressCb = nullptr;
 
 // ==================== Network outcome bookkeeping ====================
 

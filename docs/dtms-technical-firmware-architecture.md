@@ -4,7 +4,7 @@ This describes the DTMS firmware in [`Dtms/`](../Dtms). That folder is the only 
 
 ## 1. What the device does
 
-One ESP32 reads four PZEM-004T v3 energy meters (R, Y and B phases plus neutral), sends the readings to the backend over a SIMCom A7677S cellular modem every 10 seconds, and accepts remote commands and over-the-air (OTA) firmware updates. There is no display. Local status is available on the USB serial console.
+One ESP32 reads four PZEM-004T v3 energy meters (R, Y and B phases plus neutral), sends the readings to the backend over a SIMCom A7677S cellular modem every 10 seconds, and accepts remote commands and over-the-air (OTA) firmware updates. Local status is available on the USB serial console.
 
 ```mermaid
 flowchart LR
