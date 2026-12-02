@@ -622,24 +622,34 @@ inline String gsmNetworkTime()
 typedef std::function<bool(uint8_t *data, size_t len, size_t totalWritten, size_t totalSize)> StreamCallback;
 
 // Issues a GET against an ALREADY-ESTABLISHED HTTP session (see
-// httpSetupSession()) and streams the response body to `cb`. Does not tear
-// the session down itself, on success or failure -- that is the caller's
-// decision, because tearing a session down and rebuilding it is exactly the
-// operation that was producing corrupted downloads (see gsmHttpGetBody()'s
-// comment) when it happened once per chunk instead of once per attempt.
+// httpSetupSession()) and streams the response body to `cb`.
 //
 // Return value:
-//   >= 0  bytes delivered to `cb` for this call. May be less than the full
-//         range if the transfer stalled or a segment header could not be
-//         parsed -- the session itself is still assumed good; the caller can
-//         simply ask for the remaining range next, on the same session.
+//   >= 0  bytes delivered to `cb` for this call.
 //   -1    the request itself never got off the ground (URL rejected, no
-//         HTTPACTION response, or the server reported an error). This is
-//         the one case where the session should be treated as suspect.
+//         HTTPACTION response, or the server reported an error).
+//
+// `cleanExitOut`, if non-null, distinguishes two very different reasons a
+// short read can happen:
+//   true  the response ended on its own terms -- every declared byte arrived
+//         (total reached contentLen), or the modem's own "+HTTPREAD: 0"
+//         terminator was seen. The modem's internal buffer for this GET is
+//         now empty; the session is safe to reuse immediately for the next
+//         chunk.
+//   false we gave up (a stall, a malformed segment header, a header-line
+//         timeout) while the modem may still have been mid-flight on bytes
+//         it already committed to sending for THIS request. The caller
+//         should not trust the session for a new, non-overlapping request
+//         before rebuilding it -- on hardware, not rebuilding here is what
+//         let an abandoned request's tail cross-contaminate the next one
+//         and corrupt the image despite the total byte count coming out
+//         right at the end.
 inline long gsmHttpReadRange(const String &url, StreamCallback cb,
                              unsigned long actionTimeout = 120000,
-                             unsigned long stallTimeout = 30000)
+                             unsigned long stallTimeout = 30000,
+                             bool *cleanExitOut = nullptr)
 {
+  if (cleanExitOut) *cleanExitOut = false;
   if (!gsmReady) return -1;
 
   if (httpCmd("AT+HTTPPARA=\"URL\",\"" + url + "\"", 1000).indexOf("ERROR") >= 0)
@@ -677,6 +687,7 @@ inline long gsmHttpReadRange(const String &url, StreamCallback cb,
   size_t pPos = 0;
   size_t segRemain = 0;
   bool moreSegments = true;
+  bool cleanExit = true;   // flipped false at every give-up path below
   unsigned long last = millis();
 
   while (total < (size_t)contentLen && moreSegments)
@@ -684,6 +695,7 @@ inline long gsmHttpReadRange(const String &url, StreamCallback cb,
     if (millis() - last > stallTimeout)
     {
       Serial.printf("[HTTP] Stream stalled at %u/%ld bytes\n", (unsigned)total, contentLen);
+      cleanExit = false;
       break;
     }
 
@@ -698,6 +710,7 @@ inline long gsmHttpReadRange(const String &url, StreamCallback cb,
         if (!cb(buf, got, total, (size_t)contentLen))
         {
           Serial.println("[HTTP] Download aborted by consumer");
+          drainSerialQuiet(400, 4000);
           return (long)total;
         }
         segRemain -= got;
@@ -736,6 +749,7 @@ inline long gsmHttpReadRange(const String &url, StreamCallback cb,
     if (!gotNL)
     {
       Serial.println("[HTTP] Segment header timed out");
+      cleanExit = false;
       break;
     }
 
@@ -749,6 +763,7 @@ inline long gsmHttpReadRange(const String &url, StreamCallback cb,
     if (!numeric)
     {
       Serial.println("[HTTP] Malformed segment header: " + ns);
+      cleanExit = false;
       break;
     }
 
@@ -765,6 +780,7 @@ inline long gsmHttpReadRange(const String &url, StreamCallback cb,
   // still sitting in the RX buffer when the caller's next AT command or the
   // next ranged request starts reading.
   drainSerialQuiet(400, 4000);
+  if (cleanExitOut) *cleanExitOut = cleanExit;
   return (long)total;
 }
 

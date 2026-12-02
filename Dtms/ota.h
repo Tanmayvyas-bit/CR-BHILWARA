@@ -25,6 +25,18 @@ extern String otaStatus;
 #define OTA_MAX_STALLS 5
 #endif
 
+// How long gsmHttpReadRange() waits for the next byte before declaring a
+// stall. Field logs showed every "stalled" transfer resume on its own 5-8
+// seconds after the (then 30s) timeout fired -- the link was slow, not
+// dead, and giving up early was itself the bug: it caused a second request
+// to overlap with a first one that was still quietly finishing, which is
+// what corrupted the image. 60s gives several seconds of margin over the
+// worst observed real gap (~38s) while still catching a genuinely dead link
+// in a bounded time.
+#ifndef OTA_STALL_TIMEOUT_MS
+#define OTA_STALL_TIMEOUT_MS 60000UL
+#endif
+
 // Full download+verify attempts before reporting failure. A digest mismatch
 // at 100% downloaded is a plausible transient fault, not a permanent one: a
 // chunk retry after a stall tears down and rebuilds the modem's HTTP session,
@@ -206,6 +218,7 @@ inline bool performOTAAttempt(const String &fwUrl, const String &version,
     const size_t remaining = totalSize - written;
     const size_t want = (remaining < (size_t)OTA_CHUNK_BYTES) ? remaining : (size_t)OTA_CHUNK_BYTES;
     const size_t before = written;
+    bool cleanExit = false;
 
     long got = gsmHttpReadRange(
       otaRangeUrl(fwUrl, written, written + want),
@@ -235,17 +248,48 @@ inline bool performOTAAttempt(const String &fwUrl, const String &version,
           if (otaProgressCb) otaProgressCb(pct, "DOWNLOAD");
         }
         return true;
-      });
+      },
+      120000, OTA_STALL_TIMEOUT_MS, &cleanExit);
 
     if (failed) break;
 
-    // got < 0 means the request itself never got off the ground (URL
-    // rejected, no HTTPACTION) -- the one case that genuinely points at a
-    // broken session rather than a mid-stream hiccup. A soft stall or a
-    // malformed segment header still returns >= 0 (whatever was salvaged
-    // before giving up) and does NOT rebuild the session: the bytes already
-    // written are presumed good, and the next request simply asks for
-    // whatever is left on the same session.
+    // Every observed corruption on hardware traced back to the same shape:
+    // a stall gets declared, a NEW chunk request goes out on the same
+    // session, and 5-8 seconds later the OLD request's bytes resume
+    // flowing too -- i.e. the "stalled" request was not actually dead, it
+    // was just slow, and we abandoned it while the modem was still mid
+    // flight on it. Those abandoned bytes and the new request's bytes end
+    // up interleaved. OTA_STALL_TIMEOUT_MS (above) exists to make giving up
+    // early a rare event rather than the normal case; this rebuild is the
+    // backstop for whenever it still happens anyway: throw the session away
+    // and build a fresh one before trusting it with a new, non-overlapping
+    // request, since by now the old request really might still have bytes
+    // we never collected sitting in the modem's HTTP buffer.
+    if (!cleanExit)
+    {
+      if (++stalls >= OTA_MAX_STALLS)
+      {
+        failed = true;
+        failReason = "stalled at " + String((unsigned long)written) + "/" + String((unsigned long)totalSize)
+                   + " after " + String(OTA_MAX_STALLS) + " attempts";
+        break;
+      }
+      Serial.printf("[OTA] Chunk did not complete cleanly at %u bytes (request returned %ld), "
+                    "rebuilding session (%d/%d)...\n",
+                    (unsigned)written, got, stalls, OTA_MAX_STALLS);
+      delay(1000UL * stalls);
+      if (!httpSetupSession())
+      {
+        failed = true;
+        failReason = "could not rebuild HTTP session";
+        break;
+      }
+      continue;
+    }
+
+    // got < 0 with a clean exit can't happen (cleanExit defaults false and
+    // is only ever set true after a successful read), but treat it as a
+    // session failure defensively rather than looping forever on it.
     if (got < 0)
     {
       if (++sessionFailures > OTA_MAX_STALLS)
@@ -255,8 +299,6 @@ inline bool performOTAAttempt(const String &fwUrl, const String &version,
                    + "/" + String((unsigned long)totalSize);
         break;
       }
-      Serial.printf("[OTA] Session request failed, rebuilding (%d/%d)...\n",
-                    sessionFailures, OTA_MAX_STALLS);
       delay(1000UL * sessionFailures);
       if (!httpSetupSession())
       {
@@ -269,15 +311,16 @@ inline bool performOTAAttempt(const String &fwUrl, const String &version,
 
     if (written == before)
     {
+      // Cleanly completed (moreSegments went false, or contentLen was
+      // reached) but delivered nothing new -- e.g. the server answered a
+      // ranged request with an empty body. Not a stall, but not progress
+      // either; avoid spinning on it forever.
       if (++stalls >= OTA_MAX_STALLS)
       {
         failed = true;
-        failReason = "stalled at " + String((unsigned long)written) + "/" + String((unsigned long)totalSize);
+        failReason = "no progress at " + String((unsigned long)written) + "/" + String((unsigned long)totalSize);
         break;
       }
-      Serial.printf("[OTA] No progress at %u bytes (request returned %ld), retry %d/%d\n",
-                    (unsigned)written, got, stalls, OTA_MAX_STALLS);
-      delay(1000UL * stalls);
       continue;
     }
 
