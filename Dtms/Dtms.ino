@@ -7,12 +7,12 @@
 #include <Wire.h>
 #include <LiquidCrystal_I2C.h>
 
-#include "../include/data_types.h"
-#include "../include/firmware.h"
-#include "../include/device_id.h"
-#include "../include/serial_print.h"
-#include "../include/simcom_gsm.h"
-#include "../include/ota.h"
+#include "data_types.h"
+#include "firmware.h"
+#include "device_id.h"
+#include "serial_print.h"
+#include "simcom_gsm.h"
+#include "ota.h"
 
 // ==================== Globals ====================
 
