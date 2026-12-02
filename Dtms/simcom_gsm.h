@@ -532,7 +532,16 @@ inline bool httpSetupSession()
   drainSerialQuiet(150, 1000);
 
   httpCmd("AT+HTTPTERM", 500);
-  delay(100);
+
+  // Now a rare event (once per OTA attempt rather than once per chunk, see
+  // gsmHttpReadRange()), so the extra settle time costs little. Give the
+  // modem room to finish flushing anything left over from the torn-down
+  // session's TCP connection before a new one starts, then drain whatever
+  // that produced -- closing the gap drainSerialQuiet() alone cannot: bytes
+  // still in flight when we call it have nothing to drain yet.
+  delay(600);
+  drainSerialQuiet(200, 1500);
+
   if (httpCmd("AT+HTTPINIT", 3000).indexOf("ERROR") >= 0) return false;
   httpCmd("AT+CSSLCFG=\"sslversion\",0,4", 500);
   httpCmd("AT+CSSLCFG=\"authmode\",0,0", 500);
@@ -612,12 +621,26 @@ inline String gsmNetworkTime()
 
 typedef std::function<bool(uint8_t *data, size_t len, size_t totalWritten, size_t totalSize)> StreamCallback;
 
-inline long gsmHttpGetBody(const String &url, StreamCallback cb,
-                           unsigned long actionTimeout = 120000,
-                           unsigned long stallTimeout = 30000)
+// Issues a GET against an ALREADY-ESTABLISHED HTTP session (see
+// httpSetupSession()) and streams the response body to `cb`. Does not tear
+// the session down itself, on success or failure -- that is the caller's
+// decision, because tearing a session down and rebuilding it is exactly the
+// operation that was producing corrupted downloads (see gsmHttpGetBody()'s
+// comment) when it happened once per chunk instead of once per attempt.
+//
+// Return value:
+//   >= 0  bytes delivered to `cb` for this call. May be less than the full
+//         range if the transfer stalled or a segment header could not be
+//         parsed -- the session itself is still assumed good; the caller can
+//         simply ask for the remaining range next, on the same session.
+//   -1    the request itself never got off the ground (URL rejected, no
+//         HTTPACTION response, or the server reported an error). This is
+//         the one case where the session should be treated as suspect.
+inline long gsmHttpReadRange(const String &url, StreamCallback cb,
+                             unsigned long actionTimeout = 120000,
+                             unsigned long stallTimeout = 30000)
 {
   if (!gsmReady) return -1;
-  if (!httpSetupSession()) return -1;
 
   if (httpCmd("AT+HTTPPARA=\"URL\",\"" + url + "\"", 1000).indexOf("ERROR") >= 0)
   {
@@ -743,6 +766,19 @@ inline long gsmHttpGetBody(const String &url, StreamCallback cb,
   // next ranged request starts reading.
   drainSerialQuiet(400, 4000);
   return (long)total;
+}
+
+// One-shot convenience wrapper: establishes a fresh session, reads once, and
+// leaves the session as-is afterward. Nothing in this firmware currently
+// needs this -- OTA downloads reuse one session across many chunks via
+// gsmHttpReadRange() directly -- but it is kept as the obvious single-call
+// entry point for any future caller that just wants one ranged read.
+inline long gsmHttpGetBody(const String &url, StreamCallback cb,
+                           unsigned long actionTimeout = 120000,
+                           unsigned long stallTimeout = 30000)
+{
+  if (!httpSetupSession()) return -1;
+  return gsmHttpReadRange(url, cb, actionTimeout, stallTimeout);
 }
 
 // ==================== OTA Check ====================

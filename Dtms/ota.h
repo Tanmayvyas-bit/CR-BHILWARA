@@ -111,13 +111,15 @@ struct Sha256Stream
 
 // ==================== Firmware Download ====================
 // The backend's download route honours ?start=&end= byte ranges, so the image
-// is pulled in bounded chunks with a fresh HTTP session each time rather than
-// trying to drag a whole multi-hundred-KB binary through one modem session.
+// is pulled in bounded chunks over ONE HTTP session held for the whole
+// attempt, rather than either dragging a multi-hundred-KB binary through a
+// single AT+HTTPREAD call or rebuilding the session for every chunk (an
+// earlier version did the latter; see performOTAAttempt()'s comment).
 //
 // Resume is implicit: every byte handed to the callback is flashed immediately
 // and counted, so the next request simply asks for whatever is left. A chunk
 // that dies halfway costs nothing -- the following request picks up at the
-// exact byte offset reached.
+// exact byte offset reached, on the same session.
 //
 // If the far end ignores range parameters and returns the whole body, the
 // first request completes the image in one pass, which is also correct. A
@@ -166,10 +168,28 @@ inline bool performOTAAttempt(const String &fwUrl, const String &version,
     return false;
   }
 
+  // One HTTP session for the whole download, not one per chunk. Tearing a
+  // session down and rebuilding it (AT+HTTPTERM -> AT+HTTPINIT -> SSL config)
+  // is exactly the operation that produced corrupted images on hardware: a
+  // 378 KB / 32 KB-chunk transfer did that ~12 times per attempt, and a
+  // digest mismatch followed every single attempt. Rebuilding per chunk was
+  // never necessary for correctness -- a ranged GET only needs the session
+  // to exist, not to be fresh -- so it bought nothing and multiplied the
+  // number of chances for the modem's internal buffering to leak bytes from
+  // a torn-down request into the next one's response stream.
+  if (!httpSetupSession())
+  {
+    sha.cancel();
+    Update.abort();
+    failReasonOut = "could not open HTTP session";
+    return false;
+  }
+
   const unsigned long startedAt = millis();
   size_t written = 0;
   int lastPct = -1;
   int stalls = 0;
+  int sessionFailures = 0;
   bool failed = false;
   String &failReason = failReasonOut;
 
@@ -187,7 +207,7 @@ inline bool performOTAAttempt(const String &fwUrl, const String &version,
     const size_t want = (remaining < (size_t)OTA_CHUNK_BYTES) ? remaining : (size_t)OTA_CHUNK_BYTES;
     const size_t before = written;
 
-    long got = gsmHttpGetBody(
+    long got = gsmHttpReadRange(
       otaRangeUrl(fwUrl, written, written + want),
       [&](uint8_t *data, size_t len, size_t, size_t) -> bool
       {
@@ -219,6 +239,34 @@ inline bool performOTAAttempt(const String &fwUrl, const String &version,
 
     if (failed) break;
 
+    // got < 0 means the request itself never got off the ground (URL
+    // rejected, no HTTPACTION) -- the one case that genuinely points at a
+    // broken session rather than a mid-stream hiccup. A soft stall or a
+    // malformed segment header still returns >= 0 (whatever was salvaged
+    // before giving up) and does NOT rebuild the session: the bytes already
+    // written are presumed good, and the next request simply asks for
+    // whatever is left on the same session.
+    if (got < 0)
+    {
+      if (++sessionFailures > OTA_MAX_STALLS)
+      {
+        failed = true;
+        failReason = "HTTP session repeatedly failed at " + String((unsigned long)written)
+                   + "/" + String((unsigned long)totalSize);
+        break;
+      }
+      Serial.printf("[OTA] Session request failed, rebuilding (%d/%d)...\n",
+                    sessionFailures, OTA_MAX_STALLS);
+      delay(1000UL * sessionFailures);
+      if (!httpSetupSession())
+      {
+        failed = true;
+        failReason = "could not rebuild HTTP session";
+        break;
+      }
+      continue;
+    }
+
     if (written == before)
     {
       if (++stalls >= OTA_MAX_STALLS)
@@ -234,6 +282,7 @@ inline bool performOTAAttempt(const String &fwUrl, const String &version,
     }
 
     stalls = 0;
+    sessionFailures = 0;
   }
 
   // ---- Verify before committing ----
@@ -286,16 +335,14 @@ inline bool performOTAAttempt(const String &fwUrl, const String &version,
 // Downloads, flashes and verifies a firmware image, retrying the whole
 // download from scratch up to OTA_MAX_FULL_ATTEMPTS times on failure.
 //
-// A retry-from-scratch is the right response to the one failure mode this
-// pipeline cannot fully prevent on its own: a chunk retry after a stalled
-// read tears down and rebuilds the modem's HTTP session, and any bytes the
-// modem was still mid-flight on for the abandoned request have nowhere
-// defined to go but the RX buffer the next request starts reading from.
-// drainSerialQuiet() (see simcom_gsm.h) closes most of that gap, but "most"
-// is not "certain" on hardware whose exact UART timing we don't control --
-// so a digest mismatch here is treated as a plausible transient fault rather
-// than a reason to give up immediately, as it would have been otherwise:
-// it had downloaded 100% of the image and still failed verification.
+// The main defence against corruption is performOTAAttempt() holding one
+// HTTP session for the entire download (see its comment) instead of
+// rebuilding it every chunk, which is what was producing bytes left over
+// from a torn-down request leaking into the next one's response. This outer
+// retry is the backstop for whatever that doesn't catch: a digest mismatch
+// after a 100%-complete download is a plausible transient fault, not a
+// reason to leave a human to notice the failure and re-push the command by
+// hand.
 //
 // Returns true when a verified image is staged in the inactive OTA
 // partition. The caller is responsible for rebooting -- this deliberately
