@@ -55,6 +55,35 @@ inline void drainSerial()
   while (SerialGSM.available()) { SerialGSM.read(); delay(1); }
 }
 
+// Reads and discards bytes until the line has been quiet for `quietMs`, or
+// `maxMs` total elapses either way.
+//
+// This exists for the moment right after we give up on a request -- whether
+// it completed, stalled, or errored. A give-up is a decision we make on our
+// side; the modem does not know about it and can keep delivering bytes for
+// the old request after we've moved on. drainSerial() only empties what has
+// already arrived, so trailing bytes that are still in flight land in the
+// RX buffer just after it returns and sit there until the next read -- which
+// is the next AT command's response parser, or the next download's segment
+// scanner. consumeOK() has the same gap, plus it stops the moment it sees
+// the ASCII bytes "OK\r\n" anywhere in the stream, which binary firmware data
+// can produce by coincidence, stopping it early and leaving the rest queued.
+// Waiting for actual silence on the line is the only reliable way to be sure
+// nothing from the old request is still waiting to confuse the next one.
+inline void drainSerialQuiet(unsigned long quietMs, unsigned long maxMs)
+{
+  unsigned long start = millis();
+  unsigned long lastByte = millis();
+  while (millis() - lastByte < quietMs && millis() - start < maxMs)
+  {
+    if (SerialGSM.available())
+    {
+      SerialGSM.read();
+      lastByte = millis();
+    }
+  }
+}
+
 inline void sendAT(const String &cmd, unsigned int waitTime = 2000)
 {
   SerialGSM.println(cmd);
@@ -495,6 +524,13 @@ inline HttpResult httpGet(const String &path, String *responseBody = nullptr)
 
 inline bool httpSetupSession()
 {
+  // Cheap insurance against the same spillover problem: if the previous
+  // session ended abruptly (a download stall, a dropped connection) there may
+  // be bytes still arriving for it. This returns almost immediately when the
+  // line is already quiet, which is the common case, so it doesn't meaningfully
+  // slow down an ordinary telemetry POST's retry.
+  drainSerialQuiet(150, 1000);
+
   httpCmd("AT+HTTPTERM", 500);
   delay(100);
   if (httpCmd("AT+HTTPINIT", 3000).indexOf("ERROR") >= 0) return false;
@@ -698,7 +734,14 @@ inline long gsmHttpGetBody(const String &url, StreamCallback cb,
     else segRemain = segLen;
   }
 
-  consumeOK(3000);
+  // Whether this call reached its natural end (contentLen satisfied, or the
+  // modem's own "+HTTPREAD: 0" terminator) or gave up early on a stall or a
+  // malformed header, the modem may still be mid-flight on bytes it already
+  // committed to sending for this request. Wait for real silence rather than
+  // the old single-shot "OK\r\n" text match, so none of that spillover is
+  // still sitting in the RX buffer when the caller's next AT command or the
+  // next ranged request starts reading.
+  drainSerialQuiet(400, 4000);
   return (long)total;
 }
 

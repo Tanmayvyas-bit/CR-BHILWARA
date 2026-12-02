@@ -25,6 +25,17 @@ extern String otaStatus;
 #define OTA_MAX_STALLS 5
 #endif
 
+// Full download+verify attempts before reporting failure. A digest mismatch
+// at 100% downloaded is a plausible transient fault, not a permanent one: a
+// chunk retry after a stall tears down and rebuilds the modem's HTTP session,
+// and bytes already in flight for the abandoned request have nowhere defined
+// to go but the RX buffer the next request starts reading from. One retry
+// from scratch is far cheaper than leaving a human to notice the failure and
+// re-push the command by hand.
+#ifndef OTA_MAX_FULL_ATTEMPTS
+#define OTA_MAX_FULL_ATTEMPTS 3
+#endif
+
 // Overall budget for one download attempt. The backend signs the download URL
 // with a one-hour JWT, so grinding on past this point can only fail on an
 // expired token -- better to abort cleanly and let the next poll retry with a
@@ -124,62 +135,23 @@ inline String otaRangeUrl(const String &base, size_t start, size_t end)
   return url;
 }
 
-// Downloads, flashes and verifies a firmware image.
+// One download+verify attempt, starting from a clean Update.begin(). Returns
+// true when a verified image is staged. On failure, fills in failReasonOut
+// and leaves nothing open: Update.abort() has already run either way, so the
+// caller is free to try again from scratch or give up.
 //
-// Returns true when a verified image is staged in the inactive OTA partition.
-// The caller is responsible for rebooting -- performOTA() deliberately does
-// not restart, so the command-acknowledgement round trip can complete first.
-// expectedSha256 is mandatory, not defaulted: an unverified image is refused
-// below, so a caller that cannot supply a digest should not reach this at all.
-inline bool performOTA(const String &fwUrl, const String &version,
-                       size_t totalSize, const String &expectedSha256)
+// Deliberately does not touch otaInProgress or call reportFirmwareStatus --
+// those are the outer performOTA()'s job, since it decides whether a failure
+// here means "retry" or "give up," and the dashboard should see one status
+// per real attempt, not one per internal retry.
+inline bool performOTAAttempt(const String &fwUrl, const String &version,
+                              size_t totalSize, const String &expectedSha256,
+                              String &failReasonOut)
 {
-  if (otaInProgress)
-  {
-    Serial.println("[OTA] Already in progress -- request ignored");
-    return false;
-  }
-
-  if (!gsmReady)
-  {
-    Serial.println("[OTA] GSM not ready");
-    reportFirmwareStatus("failed", "GSM not ready");
-    return false;
-  }
-
-  if (totalSize == 0)
-  {
-    Serial.println("[OTA] Refusing update with unknown image size");
-    reportFirmwareStatus("failed", "Unknown image size");
-    return false;
-  }
-
-  // An image is never flashed without a digest to check it against.
-  //
-  // The backend's Firmware schema makes sha256 mandatory and every response
-  // that carries firmware_url also carries sha256, so a missing digest means
-  // something is wrong rather than merely unavailable. It is also the only
-  // defence against the one failure mode this chunked download cannot detect
-  // on its own: a server that honours `end` but ignores `start` would return
-  // overlapping ranges and assemble a plausible-looking but corrupt image.
-  if (expectedSha256.length() != 64)
-  {
-    Serial.println("[OTA] Refusing update: no usable sha256 digest supplied");
-    reportFirmwareStatus("failed", "no sha256 digest -- refused");
-    return false;
-  }
-
-  otaInProgress = true;
-  otaStatus = "Starting";
-
-  Serial.printf("[OTA] Target v%s, %u bytes (%u KB)\n",
-                version.c_str(), (unsigned)totalSize, (unsigned)(totalSize / 1024));
-
   if (!Update.begin(totalSize, U_FLASH))
   {
     Serial.printf("[OTA] Update.begin failed (err %d)\n", Update.getError());
-    reportFirmwareStatus("failed", "No OTA partition for " + String((unsigned)totalSize) + " bytes");
-    otaInProgress = false;
+    failReasonOut = "No OTA partition for " + String((unsigned)totalSize) + " bytes";
     return false;
   }
 
@@ -190,19 +162,16 @@ inline bool performOTA(const String &fwUrl, const String &version,
     // untouched, which is always the safe outcome.
     Serial.println("[OTA] SHA-256 context unavailable -- aborting rather than flashing unverified");
     Update.abort();
-    reportFirmwareStatus("failed", "sha256 context unavailable");
-    otaInProgress = false;
+    failReasonOut = "sha256 context unavailable";
     return false;
   }
-
-  reportFirmwareStatus("downloading", version);
 
   const unsigned long startedAt = millis();
   size_t written = 0;
   int lastPct = -1;
   int stalls = 0;
   bool failed = false;
-  String failReason;
+  String &failReason = failReasonOut;
 
   while (written < totalSize && !failed)
   {
@@ -294,34 +263,117 @@ inline bool performOTA(const String &fwUrl, const String &version,
 
   if (failed)
   {
-    Serial.println("[OTA] FAILED: " + failReason);
+    Serial.println("[OTA] Attempt failed: " + failReason);
     Update.abort();
-    otaStatus = "Failed";
     if (otaProgressCb) otaProgressCb(lastPct < 0 ? 0 : lastPct, "FAILED");
-    reportFirmwareStatus("failed", failReason);
-    otaInProgress = false;
     return false;
   }
 
   if (Update.hasError() || !Update.end())
   {
-    String why = "finalize failed (err " + String(Update.getError()) + ")";
-    Serial.println("[OTA] " + why);
+    failReasonOut = "finalize failed (err " + String(Update.getError()) + ")";
+    Serial.println("[OTA] " + failReasonOut);
     Update.abort();
-    otaStatus = "Failed";
     if (otaProgressCb) otaProgressCb(lastPct < 0 ? 0 : lastPct, "FAILED");
-    reportFirmwareStatus("failed", why);
-    otaInProgress = false;
     return false;
   }
 
-  otaStatus = "Completed";
+  Serial.println("[OTA] SHA-256 verified, image flashed and ready to boot v" + version);
   if (otaProgressCb) otaProgressCb(100, "DONE");
-  reportFirmwareStatus("success", version);
-
-  Serial.println("[OTA] Image flashed and verified, ready to boot v" + version);
-  otaInProgress = false;
   return true;
+}
+
+// Downloads, flashes and verifies a firmware image, retrying the whole
+// download from scratch up to OTA_MAX_FULL_ATTEMPTS times on failure.
+//
+// A retry-from-scratch is the right response to the one failure mode this
+// pipeline cannot fully prevent on its own: a chunk retry after a stalled
+// read tears down and rebuilds the modem's HTTP session, and any bytes the
+// modem was still mid-flight on for the abandoned request have nowhere
+// defined to go but the RX buffer the next request starts reading from.
+// drainSerialQuiet() (see simcom_gsm.h) closes most of that gap, but "most"
+// is not "certain" on hardware whose exact UART timing we don't control --
+// so a digest mismatch here is treated as a plausible transient fault rather
+// than a reason to give up immediately, as it would have been otherwise:
+// it had downloaded 100% of the image and still failed verification.
+//
+// Returns true when a verified image is staged in the inactive OTA
+// partition. The caller is responsible for rebooting -- this deliberately
+// does not restart, so the command-acknowledgement round trip can complete
+// first.
+//
+// expectedSha256 is mandatory, not defaulted: an unverified image is refused
+// below, so a caller that cannot supply a digest should not reach this at all.
+inline bool performOTA(const String &fwUrl, const String &version,
+                       size_t totalSize, const String &expectedSha256)
+{
+  if (otaInProgress)
+  {
+    Serial.println("[OTA] Already in progress -- request ignored");
+    return false;
+  }
+
+  if (!gsmReady)
+  {
+    Serial.println("[OTA] GSM not ready");
+    reportFirmwareStatus("failed", "GSM not ready");
+    return false;
+  }
+
+  if (totalSize == 0)
+  {
+    Serial.println("[OTA] Refusing update with unknown image size");
+    reportFirmwareStatus("failed", "Unknown image size");
+    return false;
+  }
+
+  // An image is never flashed without a digest to check it against.
+  //
+  // The backend's Firmware schema makes sha256 mandatory and every response
+  // that carries firmware_url also carries sha256, so a missing digest means
+  // something is wrong rather than merely unavailable. It is also the only
+  // defence against the one failure mode this chunked download cannot detect
+  // on its own: a server that honours `end` but ignores `start` would return
+  // overlapping ranges and assemble a plausible-looking but corrupt image.
+  if (expectedSha256.length() != 64)
+  {
+    Serial.println("[OTA] Refusing update: no usable sha256 digest supplied");
+    reportFirmwareStatus("failed", "no sha256 digest -- refused");
+    return false;
+  }
+
+  otaInProgress = true;
+  otaStatus = "Starting";
+
+  String failReason;
+  for (int attempt = 1; attempt <= OTA_MAX_FULL_ATTEMPTS; attempt++)
+  {
+    Serial.printf("[OTA] Target v%s, %u bytes (%u KB) -- attempt %d/%d\n",
+                  version.c_str(), (unsigned)totalSize, (unsigned)(totalSize / 1024),
+                  attempt, OTA_MAX_FULL_ATTEMPTS);
+    reportFirmwareStatus("downloading", version + (attempt > 1 ? " (retry " + String(attempt) + ")" : ""));
+
+    failReason = "";
+    if (performOTAAttempt(fwUrl, version, totalSize, expectedSha256, failReason))
+    {
+      otaStatus = "Completed";
+      reportFirmwareStatus("success", version);
+      otaInProgress = false;
+      return true;
+    }
+
+    if (attempt < OTA_MAX_FULL_ATTEMPTS)
+    {
+      Serial.printf("[OTA] Retrying from scratch (%d/%d)...\n", attempt + 1, OTA_MAX_FULL_ATTEMPTS);
+      delay(2000);
+    }
+  }
+
+  Serial.println("[OTA] FAILED after " + String(OTA_MAX_FULL_ATTEMPTS) + " attempts: " + failReason);
+  otaStatus = "Failed";
+  reportFirmwareStatus("failed", failReason + " (after " + String(OTA_MAX_FULL_ATTEMPTS) + " attempts)");
+  otaInProgress = false;
+  return false;
 }
 
 // Asks the backend whether a newer build exists and installs it if so.
