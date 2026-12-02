@@ -13,53 +13,42 @@ extern String otaStatus;
 #define OTA_REBOOT_DELAY_MS 3000
 #endif
 
-// Bytes requested per ranged HTTP GET. Small enough that the modem's HTTP
-// buffer can hand over a whole chunk without stalling, large enough to keep
-// per-request overhead reasonable over a cellular link.
+// Bytes requested per ranged HTTP GET, and the size of the RAM buffer each
+// chunk is collected in before it touches flash. If the heap cannot supply a
+// buffer this large, performOTAAttempt() halves it down to 4 KB.
 #ifndef OTA_CHUNK_BYTES
 #define OTA_CHUNK_BYTES 32768
 #endif
 
-// Consecutive zero-progress chunk requests tolerated before giving up.
-#ifndef OTA_MAX_STALLS
-#define OTA_MAX_STALLS 5
+// Times a single chunk is re-fetched before the attempt is abandoned.
+#ifndef OTA_MAX_CHUNK_RETRIES
+#define OTA_MAX_CHUNK_RETRIES 5
 #endif
 
-// How long gsmHttpReadRange() waits for the next byte before declaring a
-// stall. Field logs showed every "stalled" transfer resume on its own 5-8
-// seconds after the (then 30s) timeout fired -- the link was slow, not
-// dead, and giving up early was itself the bug: it caused a second request
-// to overlap with a first one that was still quietly finishing, which is
-// what corrupted the image. 60s gives several seconds of margin over the
-// worst observed real gap (~38s) while still catching a genuinely dead link
-// in a bounded time.
+// No-byte timeout while AT+HTTPREAD is streaming. The modem already holds the
+// whole chunk in its own memory at that point and sends it at UART speed, so
+// a healthy 32 KB chunk arrives in well under a second. Ten seconds of
+// silence can only mean bytes were lost.
 #ifndef OTA_STALL_TIMEOUT_MS
-#define OTA_STALL_TIMEOUT_MS 60000UL
+#define OTA_STALL_TIMEOUT_MS 10000UL
 #endif
 
-// Full download+verify attempts before reporting failure. A digest mismatch
-// at 100% downloaded is a plausible transient fault, not a permanent one: a
-// chunk retry after a stall tears down and rebuilds the modem's HTTP session,
-// and bytes already in flight for the abandoned request have nowhere defined
-// to go but the RX buffer the next request starts reading from. One retry
-// from scratch is far cheaper than leaving a human to notice the failure and
-// re-push the command by hand.
+// Full download attempts before reporting failure. With per-chunk checks,
+// a corrupt chunk is re-fetched instead of flashed, so this outer retry
+// should rarely be needed.
 #ifndef OTA_MAX_FULL_ATTEMPTS
 #define OTA_MAX_FULL_ATTEMPTS 3
 #endif
 
 // Overall budget for one download attempt. The backend signs the download URL
-// with a one-hour JWT, so grinding on past this point can only fail on an
-// expired token -- better to abort cleanly and let the next poll retry with a
-// freshly signed URL. Without this, slow progress that never stalls outright
-// could keep the loop blocked indefinitely.
+// with a one-hour JWT, so continuing past this point can only fail on an
+// expired token.
 #ifndef OTA_TOTAL_TIMEOUT_MS
 #define OTA_TOTAL_TIMEOUT_MS 2700000UL   // 45 min
 #endif
 
-// Optional progress hook, so the LCD can show download state during the
-// (minutes-long) blocking download. Set it from the sketch; leave it null to
-// disable. Signature: (percent 0..100, phase label).
+// Optional progress hook so the LCD can show download state. Called between
+// chunks only, never while the modem is streaming.
 typedef void (*OtaProgressFn)(int pct, const char *phase);
 extern OtaProgressFn otaProgressCb;
 
@@ -73,7 +62,7 @@ inline void setupOTA()
 // The generic mbedtls_md_* API is used instead of mbedtls_sha256_*: its symbol
 // names are identical across the mbedTLS 2.x and 3.x builds shipped by
 // different ESP32 Arduino cores, whereas mbedtls_sha256_starts() was renamed
-// to/from mbedtls_sha256_starts_ret() between those versions.
+// between those versions.
 
 struct Sha256Stream
 {
@@ -119,24 +108,45 @@ struct Sha256Stream
   {
     if (active) { mbedtls_md_free(&ctx); active = false; }
   }
+
+  ~Sha256Stream() { cancel(); }
+};
+
+// Owns the chunk buffer so every return path frees it.
+struct ChunkBuffer
+{
+  uint8_t *data = nullptr;
+  size_t capacity = 0;
+
+  // Tries `preferred` bytes, halving down to 4 KB if the heap is fragmented.
+  bool allocate(size_t preferred)
+  {
+    for (size_t size = preferred; size >= 4096; size /= 2)
+    {
+      data = (uint8_t *)malloc(size);
+      if (data) { capacity = size; return true; }
+    }
+    return false;
+  }
+
+  ~ChunkBuffer() { free(data); }
 };
 
 // ==================== Firmware Download ====================
-// The backend's download route honours ?start=&end= byte ranges, so the image
-// is pulled in bounded chunks over ONE HTTP session held for the whole
-// attempt, rather than either dragging a multi-hundred-KB binary through a
-// single AT+HTTPREAD call or rebuilding the session for every chunk (an
-// earlier version did the latter; see performOTAAttempt()'s comment).
+// Why chunks go through RAM first:
 //
-// Resume is implicit: every byte handed to the callback is flashed immediately
-// and counted, so the next request simply asks for whatever is left. A chunk
-// that dies halfway costs nothing -- the following request picks up at the
-// exact byte offset reached, on the same session.
+// Writing to flash while the modem streams AT+HTTPREAD loses bytes. A flash
+// erase or write disables the ESP32's instruction cache, which also stops the
+// UART interrupt from running, and the UART's 128-byte hardware FIFO
+// overflows within about 1.4 ms at 921600 baud. The callback was also slower
+// than the line (flash, SHA, serial printing and I2C LCD updates per
+// percent), so the 16 KB RX buffer could fill up on top of that.
 //
-// If the far end ignores range parameters and returns the whole body, the
-// first request completes the image in one pass, which is also correct. A
-// server that honours `end` but ignores `start` would produce a corrupt image;
-// that is precisely what the SHA-256 check below exists to catch.
+// The fix is to keep the streaming phase to a plain memcpy: collect the whole
+// chunk in RAM, check that its length and framing are intact, and only then
+// hash it and write it to flash, while the modem is idle. A chunk that fails
+// the check is discarded and re-fetched from the same offset. Nothing
+// unverified ever reaches flash, so one bad chunk cannot corrupt the image.
 
 inline String otaRangeUrl(const String &base, size_t start, size_t end)
 {
@@ -151,17 +161,20 @@ inline String otaRangeUrl(const String &base, size_t start, size_t end)
 
 // One download+verify attempt, starting from a clean Update.begin(). Returns
 // true when a verified image is staged. On failure, fills in failReasonOut
-// and leaves nothing open: Update.abort() has already run either way, so the
-// caller is free to try again from scratch or give up.
-//
-// Deliberately does not touch otaInProgress or call reportFirmwareStatus --
-// those are the outer performOTA()'s job, since it decides whether a failure
-// here means "retry" or "give up," and the dashboard should see one status
-// per real attempt, not one per internal retry.
+// and leaves nothing open (Update.abort() has run).
 inline bool performOTAAttempt(const String &fwUrl, const String &version,
                               size_t totalSize, const String &expectedSha256,
                               String &failReasonOut)
 {
+  ChunkBuffer chunk;
+  if (!chunk.allocate(OTA_CHUNK_BYTES))
+  {
+    failReasonOut = "no RAM for chunk buffer (free heap " + String((unsigned)ESP.getFreeHeap()) + ")";
+    Serial.println("[OTA] " + failReasonOut);
+    return false;
+  }
+  Serial.printf("[OTA] Chunk buffer: %u bytes\n", (unsigned)chunk.capacity);
+
   if (!Update.begin(totalSize, U_FLASH))
   {
     Serial.printf("[OTA] Update.begin failed (err %d)\n", Update.getError());
@@ -172,26 +185,14 @@ inline bool performOTAAttempt(const String &fwUrl, const String &version,
   Sha256Stream sha;
   if (!sha.begin())
   {
-    // Cannot verify, so do not flash. Aborting here leaves the running image
-    // untouched, which is always the safe outcome.
     Serial.println("[OTA] SHA-256 context unavailable -- aborting rather than flashing unverified");
     Update.abort();
     failReasonOut = "sha256 context unavailable";
     return false;
   }
 
-  // One HTTP session for the whole download, not one per chunk. Tearing a
-  // session down and rebuilding it (AT+HTTPTERM -> AT+HTTPINIT -> SSL config)
-  // is exactly the operation that produced corrupted images on hardware: a
-  // 378 KB / 32 KB-chunk transfer did that ~12 times per attempt, and a
-  // digest mismatch followed every single attempt. Rebuilding per chunk was
-  // never necessary for correctness -- a ranged GET only needs the session
-  // to exist, not to be fresh -- so it bought nothing and multiplied the
-  // number of chances for the modem's internal buffering to leak bytes from
-  // a torn-down request into the next one's response stream.
   if (!httpSetupSession())
   {
-    sha.cancel();
     Update.abort();
     failReasonOut = "could not open HTTP session";
     return false;
@@ -199,201 +200,129 @@ inline bool performOTAAttempt(const String &fwUrl, const String &version,
 
   const unsigned long startedAt = millis();
   size_t written = 0;
-  int lastPct = -1;
-  int stalls = 0;
-  int sessionFailures = 0;
-  bool failed = false;
-  String &failReason = failReasonOut;
+  int retries = 0;
+  int totalRefetches = 0;
 
-  while (written < totalSize && !failed)
+  while (written < totalSize)
   {
     if (millis() - startedAt > OTA_TOTAL_TIMEOUT_MS)
     {
-      failed = true;
-      failReason = "timed out after " + String((unsigned long)((millis() - startedAt) / 60000UL))
-                 + " min at " + String((unsigned long)written) + "/" + String((unsigned long)totalSize);
-      break;
+      failReasonOut = "timed out at " + String((unsigned long)written) + "/" + String((unsigned long)totalSize);
+      Update.abort();
+      return false;
     }
 
     const size_t remaining = totalSize - written;
-    const size_t want = (remaining < (size_t)OTA_CHUNK_BYTES) ? remaining : (size_t)OTA_CHUNK_BYTES;
-    const size_t before = written;
-    bool cleanExit = false;
+    const size_t want = (remaining < chunk.capacity) ? remaining : chunk.capacity;
 
-    long got = gsmHttpReadRange(
+    // Streaming phase: copy into RAM only. No flash, no printing, no LCD.
+    size_t filled = 0;
+    size_t received = 0;
+    long declared = 0;
+    RangeReadStatus st = gsmHttpReadRange(
       otaRangeUrl(fwUrl, written, written + want),
       [&](uint8_t *data, size_t len, size_t, size_t) -> bool
       {
-        // Never write past the declared image size, however much the server sends.
-        if (written + len > totalSize) len = totalSize - written;
-        if (len == 0) return false;
-
-        if (Update.write(data, len) != len)
-        {
-          failed = true;
-          failReason = "flash write failed at " + String((unsigned long)written);
-          return false;
-        }
-
-        sha.update(data, len);
-        written += len;
-
-        int pct = (int)((written * 100UL) / totalSize);
-        if (pct != lastPct)
-        {
-          lastPct = pct;
-          otaStatus = String(pct) + "%";
-          Serial.printf("[OTA] %d%% (%u/%u KB)\n", pct,
-                        (unsigned)(written / 1024), (unsigned)(totalSize / 1024));
-          if (otaProgressCb) otaProgressCb(pct, "DOWNLOAD");
-        }
+        if (filled + len > want) return false;   // server sent more than asked
+        memcpy(chunk.data + filled, data, len);
+        filled += len;
         return true;
       },
-      120000, OTA_STALL_TIMEOUT_MS, &cleanExit);
+      received, declared, 120000, OTA_STALL_TIMEOUT_MS);
 
-    if (failed) break;
+    bool chunkOk = (st == RangeReadStatus::Ok)
+                && declared == (long)want
+                && filled == want;
 
-    // Every observed corruption on hardware traced back to the same shape:
-    // a stall gets declared, a NEW chunk request goes out on the same
-    // session, and 5-8 seconds later the OLD request's bytes resume
-    // flowing too -- i.e. the "stalled" request was not actually dead, it
-    // was just slow, and we abandoned it while the modem was still mid
-    // flight on it. Those abandoned bytes and the new request's bytes end
-    // up interleaved. OTA_STALL_TIMEOUT_MS (above) exists to make giving up
-    // early a rare event rather than the normal case; this rebuild is the
-    // backstop for whenever it still happens anyway: throw the session away
-    // and build a fresh one before trusting it with a new, non-overlapping
-    // request, since by now the old request really might still have bytes
-    // we never collected sitting in the modem's HTTP buffer.
-    if (!cleanExit)
+    if (!chunkOk)
     {
-      if (++stalls >= OTA_MAX_STALLS)
+      totalRefetches++;
+      if (++retries > OTA_MAX_CHUNK_RETRIES)
       {
-        failed = true;
-        failReason = "stalled at " + String((unsigned long)written) + "/" + String((unsigned long)totalSize)
-                   + " after " + String(OTA_MAX_STALLS) + " attempts";
-        break;
+        failReasonOut = "chunk at " + String((unsigned long)written) + " failed "
+                      + String(OTA_MAX_CHUNK_RETRIES) + " times (" + rangeReadStatusName(st) + ")";
+        Update.abort();
+        return false;
       }
-      Serial.printf("[OTA] Chunk did not complete cleanly at %u bytes (request returned %ld), "
-                    "rebuilding session (%d/%d)...\n",
-                    (unsigned)written, got, stalls, OTA_MAX_STALLS);
-      delay(1000UL * stalls);
+
+      Serial.printf("[OTA] Chunk at %u rejected (%s, got %u/%u, server declared %ld) -- re-fetching (%d/%d)\n",
+                    (unsigned)written, rangeReadStatusName(st), (unsigned)filled, (unsigned)want,
+                    declared, retries, OTA_MAX_CHUNK_RETRIES);
+
+      // The modem may still hold part of the abandoned response, so start
+      // the retry on a fresh session.
+      delay(500UL * retries);
       if (!httpSetupSession())
       {
-        failed = true;
-        failReason = "could not rebuild HTTP session";
-        break;
+        failReasonOut = "could not rebuild HTTP session";
+        Update.abort();
+        return false;
       }
       continue;
     }
 
-    // got < 0 with a clean exit can't happen (cleanExit defaults false and
-    // is only ever set true after a successful read), but treat it as a
-    // session failure defensively rather than looping forever on it.
-    if (got < 0)
+    // Commit phase: the modem is idle now, so flash work cannot lose bytes.
+    sha.update(chunk.data, want);
+    if (Update.write(chunk.data, want) != want)
     {
-      if (++sessionFailures > OTA_MAX_STALLS)
-      {
-        failed = true;
-        failReason = "HTTP session repeatedly failed at " + String((unsigned long)written)
-                   + "/" + String((unsigned long)totalSize);
-        break;
-      }
-      delay(1000UL * sessionFailures);
-      if (!httpSetupSession())
-      {
-        failed = true;
-        failReason = "could not rebuild HTTP session";
-        break;
-      }
-      continue;
+      failReasonOut = "flash write failed at " + String((unsigned long)written)
+                    + " (err " + String(Update.getError()) + ")";
+      Update.abort();
+      return false;
     }
 
-    if (written == before)
-    {
-      // Cleanly completed (moreSegments went false, or contentLen was
-      // reached) but delivered nothing new -- e.g. the server answered a
-      // ranged request with an empty body. Not a stall, but not progress
-      // either; avoid spinning on it forever.
-      if (++stalls >= OTA_MAX_STALLS)
-      {
-        failed = true;
-        failReason = "no progress at " + String((unsigned long)written) + "/" + String((unsigned long)totalSize);
-        break;
-      }
-      continue;
-    }
+    written += want;
+    retries = 0;
 
-    stalls = 0;
-    sessionFailures = 0;
+    int pct = (int)((written * 100UL) / totalSize);
+    otaStatus = String(pct) + "%";
+    Serial.printf("[OTA] %d%% (%u/%u KB)\n", pct,
+                  (unsigned)(written / 1024), (unsigned)(totalSize / 1024));
+    if (otaProgressCb) otaProgressCb(pct, "DOWNLOAD");
   }
+
+  Serial.printf("[OTA] Download complete in %lu s, %d chunk re-fetch(es)\n",
+                (millis() - startedAt) / 1000UL, totalRefetches);
 
   // ---- Verify before committing ----
-  if (!failed)
-  {
-    String actual = sha.finishHex();
-    String expect = expectedSha256;
-    expect.toLowerCase();
+  String actual = sha.finishHex();
+  String expect = expectedSha256;
+  expect.toLowerCase();
 
-    if (actual.length() != 64 || actual != expect)
-    {
-      failed = true;
-      failReason = "sha256 mismatch";
-      Serial.println("[OTA] DIGEST MISMATCH -- refusing to boot this image");
-      Serial.println("[OTA]   expected: " + expect);
-      Serial.println("[OTA]   actual  : " + actual);
-    }
-    else
-    {
-      Serial.println("[OTA] SHA-256 verified");
-    }
-  }
-  else
+  if (actual.length() != 64 || actual != expect)
   {
-    sha.cancel();
-  }
-
-  if (failed)
-  {
-    Serial.println("[OTA] Attempt failed: " + failReason);
+    Serial.println("[OTA] DIGEST MISMATCH -- refusing to boot this image");
+    Serial.println("[OTA]   expected: " + expect);
+    Serial.println("[OTA]   actual  : " + actual);
+    failReasonOut = "sha256 mismatch";
     Update.abort();
-    if (otaProgressCb) otaProgressCb(lastPct < 0 ? 0 : lastPct, "FAILED");
+    if (otaProgressCb) otaProgressCb(100, "FAILED");
     return false;
   }
+  Serial.println("[OTA] SHA-256 verified");
 
   if (Update.hasError() || !Update.end())
   {
     failReasonOut = "finalize failed (err " + String(Update.getError()) + ")";
     Serial.println("[OTA] " + failReasonOut);
     Update.abort();
-    if (otaProgressCb) otaProgressCb(lastPct < 0 ? 0 : lastPct, "FAILED");
+    if (otaProgressCb) otaProgressCb(100, "FAILED");
     return false;
   }
 
-  Serial.println("[OTA] SHA-256 verified, image flashed and ready to boot v" + version);
+  Serial.println("[OTA] Image flashed and ready to boot v" + version);
   if (otaProgressCb) otaProgressCb(100, "DONE");
   return true;
 }
 
 // Downloads, flashes and verifies a firmware image, retrying the whole
-// download from scratch up to OTA_MAX_FULL_ATTEMPTS times on failure.
-//
-// The main defence against corruption is performOTAAttempt() holding one
-// HTTP session for the entire download (see its comment) instead of
-// rebuilding it every chunk, which is what was producing bytes left over
-// from a torn-down request leaking into the next one's response. This outer
-// retry is the backstop for whatever that doesn't catch: a digest mismatch
-// after a 100%-complete download is a plausible transient fault, not a
-// reason to leave a human to notice the failure and re-push the command by
-// hand.
+// download up to OTA_MAX_FULL_ATTEMPTS times.
 //
 // Returns true when a verified image is staged in the inactive OTA
-// partition. The caller is responsible for rebooting -- this deliberately
-// does not restart, so the command-acknowledgement round trip can complete
-// first.
+// partition. The caller is responsible for rebooting, so the command
+// acknowledgement round trip can complete first.
 //
-// expectedSha256 is mandatory, not defaulted: an unverified image is refused
-// below, so a caller that cannot supply a digest should not reach this at all.
+// expectedSha256 is mandatory: an unverified image is refused.
 inline bool performOTA(const String &fwUrl, const String &version,
                        size_t totalSize, const String &expectedSha256)
 {
@@ -417,14 +346,8 @@ inline bool performOTA(const String &fwUrl, const String &version,
     return false;
   }
 
-  // An image is never flashed without a digest to check it against.
-  //
-  // The backend's Firmware schema makes sha256 mandatory and every response
-  // that carries firmware_url also carries sha256, so a missing digest means
-  // something is wrong rather than merely unavailable. It is also the only
-  // defence against the one failure mode this chunked download cannot detect
-  // on its own: a server that honours `end` but ignores `start` would return
-  // overlapping ranges and assemble a plausible-looking but corrupt image.
+  // The backend's Firmware schema makes sha256 mandatory, so a missing digest
+  // means something is wrong. Never flash without one.
   if (expectedSha256.length() != 64)
   {
     Serial.println("[OTA] Refusing update: no usable sha256 digest supplied");
@@ -452,6 +375,7 @@ inline bool performOTA(const String &fwUrl, const String &version,
       return true;
     }
 
+    Serial.println("[OTA] Attempt failed: " + failReason);
     if (attempt < OTA_MAX_FULL_ATTEMPTS)
     {
       Serial.printf("[OTA] Retrying from scratch (%d/%d)...\n", attempt + 1, OTA_MAX_FULL_ATTEMPTS);

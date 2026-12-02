@@ -610,52 +610,80 @@ inline String gsmNetworkTime()
 }
 
 // ==================== Streaming Binary Download ====================
-// Issues a GET and feeds the response body to a callback without buffering it
-// in a String. The modem answers AT+HTTPREAD with multi-segment framing --
-// "+HTTPREAD: <len>\r\n<raw bytes>" repeated and closed by "+HTTPREAD: 0" --
-// so segment headers have to be picked out of the byte stream as it arrives.
+// Issues a GET on an already-open HTTP session and feeds the response body to
+// a callback. The modem answers AT+HTTPREAD with multi-segment framing:
 //
-// Returns the number of body bytes handed to the callback, or -1 when the
-// request itself failed. A short return means the transfer stalled midway; the
-// caller decides whether to retry that range or give up.
+//   OK
+//
+//   +HTTPREAD: 1024
+//   <1024 raw bytes>
+//   +HTTPREAD: 1024
+//   <1024 raw bytes>
+//   ...
+//   +HTTPREAD: 0
+//
+// By the time AT+HTTPACTION reports "+HTTPACTION: 0,206,<len>", the modem has
+// already downloaded the whole body into its own memory. AT+HTTPREAD then
+// pumps those bytes out at full UART speed (921600 baud, ~90 KB/s) with no
+// network involvement. So a gap in the middle of AT+HTTPREAD is never a slow
+// network. It means the ESP32 dropped bytes on its side and is now waiting
+// for bytes the modem already sent.
+//
+// Dropped bytes shift everything that follows: the segment counter eats into
+// the next "\r\n+HTTPREAD: 1024\r\n" header and treats it as payload. That is
+// what corrupts the image while the byte count still reaches 100%. The
+// framing check below catches the shift: after the first segment, the only
+// bytes allowed between segments are '\r' and '\n'. Anything else means the
+// stream lost alignment, and the chunk is reported as dirty.
 
 typedef std::function<bool(uint8_t *data, size_t len, size_t totalWritten, size_t totalSize)> StreamCallback;
 
-// Issues a GET against an ALREADY-ESTABLISHED HTTP session (see
-// httpSetupSession()) and streams the response body to `cb`.
-//
-// Return value:
-//   >= 0  bytes delivered to `cb` for this call.
-//   -1    the request itself never got off the ground (URL rejected, no
-//         HTTPACTION response, or the server reported an error).
-//
-// `cleanExitOut`, if non-null, distinguishes two very different reasons a
-// short read can happen:
-//   true  the response ended on its own terms -- every declared byte arrived
-//         (total reached contentLen), or the modem's own "+HTTPREAD: 0"
-//         terminator was seen. The modem's internal buffer for this GET is
-//         now empty; the session is safe to reuse immediately for the next
-//         chunk.
-//   false we gave up (a stall, a malformed segment header, a header-line
-//         timeout) while the modem may still have been mid-flight on bytes
-//         it already committed to sending for THIS request. The caller
-//         should not trust the session for a new, non-overlapping request
-//         before rebuilding it -- on hardware, not rebuilding here is what
-//         let an abandoned request's tail cross-contaminate the next one
-//         and corrupt the image despite the total byte count coming out
-//         right at the end.
-inline long gsmHttpReadRange(const String &url, StreamCallback cb,
-                             unsigned long actionTimeout = 120000,
-                             unsigned long stallTimeout = 30000,
-                             bool *cleanExitOut = nullptr)
+// Why a range read ended. Only ReadOk means every declared byte arrived with
+// intact framing.
+enum class RangeReadStatus
 {
-  if (cleanExitOut) *cleanExitOut = false;
-  if (!gsmReady) return -1;
+  Ok,            // all contentLen bytes received, framing intact
+  RequestFailed, // URL rejected, no HTTPACTION, or non-2xx status
+  Stalled,       // no byte for stallTimeout ms during AT+HTTPREAD
+  FramingError,  // garbage between segments, or a malformed segment header
+  Aborted        // the callback refused data
+};
+
+inline const char *rangeReadStatusName(RangeReadStatus s)
+{
+  switch (s)
+  {
+    case RangeReadStatus::Ok:            return "ok";
+    case RangeReadStatus::RequestFailed: return "request failed";
+    case RangeReadStatus::Stalled:       return "stalled";
+    case RangeReadStatus::FramingError:  return "framing error";
+    case RangeReadStatus::Aborted:       return "aborted";
+  }
+  return "unknown";
+}
+
+// Reads one ranged GET on the current session.
+//
+// The callback must be cheap. It runs while the modem is streaming at full
+// UART speed, so anything slow here (flash writes, LCD updates, serial
+// printing) lets the RX buffer overflow and drops bytes. The OTA code copies
+// into RAM only and does its flash work after this returns.
+//
+// `contentLenOut` receives the body length the server declared, so the
+// caller can check it against the range it asked for.
+inline RangeReadStatus gsmHttpReadRange(const String &url, StreamCallback cb,
+                                        size_t &receivedOut, long &contentLenOut,
+                                        unsigned long actionTimeout = 120000,
+                                        unsigned long stallTimeout = 10000)
+{
+  receivedOut = 0;
+  contentLenOut = 0;
+  if (!gsmReady) return RangeReadStatus::RequestFailed;
 
   if (httpCmd("AT+HTTPPARA=\"URL\",\"" + url + "\"", 1000).indexOf("ERROR") >= 0)
   {
     Serial.println("[HTTP] Download URL rejected by modem");
-    return -1;
+    return RangeReadStatus::RequestFailed;
   }
   httpCmd("AT+HTTPPARA=\"CONTENT\",\"application/octet-stream\"", 200);
 
@@ -664,15 +692,16 @@ inline long gsmHttpReadRange(const String &url, StreamCallback cb,
   if (!parseHttpAction(httpActionCmd(0, actionTimeout), code, contentLen))
   {
     Serial.println("[HTTP] Download: no HTTPACTION response");
-    return -1;
+    return RangeReadStatus::RequestFailed;
   }
 
   // 206 Partial Content is the expected reply to a ranged request.
   if ((code != 200 && code != 206) || contentLen <= 0)
   {
     Serial.printf("[HTTP] Download rejected: code=%d len=%ld\n", code, contentLen);
-    return -1;
+    return RangeReadStatus::RequestFailed;
   }
+  contentLenOut = contentLen;
 
   drainSerial();
   SerialGSM.print("AT+HTTPREAD=");
@@ -680,26 +709,47 @@ inline long gsmHttpReadRange(const String &url, StreamCallback cb,
 
   const char prefix[] = "+HTTPREAD: ";
   const size_t prefixLen = sizeof(prefix) - 1;
-  const unsigned long HEADER_LINE_TIMEOUT = 5000;
+  const unsigned long HEADER_LINE_TIMEOUT = 2000;
+
+  // How long to wait for the "+HTTPREAD: 0" terminator once every declared
+  // byte has arrived. If it never comes, the chunk is still accepted (the
+  // final SHA-256 check remains as a backstop), so a modem that omits the
+  // terminator cannot block OTA.
+  const unsigned long TERMINATOR_TIMEOUT = 1500;
 
   uint8_t buf[1024];
   size_t total = 0;
   size_t pPos = 0;
   size_t segRemain = 0;
-  bool moreSegments = true;
-  bool cleanExit = true;   // flipped false at every give-up path below
+  bool sawFirstSegment = false;
+  bool done = false;
+  RangeReadStatus status = RangeReadStatus::Ok;
   unsigned long last = millis();
 
-  while (total < (size_t)contentLen && moreSegments)
+  // The bytes between one segment's data and the next header (normally
+  // "\r\n"). The first gap in a response is remembered and every later gap
+  // must match it. A loss of one or two data bytes makes the parser swallow
+  // part of a separator, and this comparison is what catches that.
+  String gap;
+  String firstGap;
+  bool haveFirstGap = false;
+
+  while (!done)
   {
-    if (millis() - last > stallTimeout)
+    const bool allBytesIn = (total == (size_t)contentLen);
+    if (allBytesIn && millis() - last > TERMINATOR_TIMEOUT)
+    {
+      Serial.println("[HTTP] No +HTTPREAD: 0 terminator seen; accepting chunk on byte count");
+      break;
+    }
+    if (!allBytesIn && millis() - last > stallTimeout)
     {
       Serial.printf("[HTTP] Stream stalled at %u/%ld bytes\n", (unsigned)total, contentLen);
-      cleanExit = false;
+      status = RangeReadStatus::Stalled;
       break;
     }
 
-    // Inside a segment: pass raw bytes straight through to the consumer.
+    // Inside a segment: copy raw bytes straight through to the consumer.
     if (segRemain > 0)
     {
       size_t want = segRemain > sizeof(buf) ? sizeof(buf) : segRemain;
@@ -709,9 +759,8 @@ inline long gsmHttpReadRange(const String &url, StreamCallback cb,
         last = millis();
         if (!cb(buf, got, total, (size_t)contentLen))
         {
-          Serial.println("[HTTP] Download aborted by consumer");
-          drainSerialQuiet(400, 4000);
-          return (long)total;
+          status = RangeReadStatus::Aborted;
+          break;
         }
         segRemain -= got;
         total += got;
@@ -727,6 +776,20 @@ inline long gsmHttpReadRange(const String &url, StreamCallback cb,
 
     if (c != prefix[pPos])
     {
+      // Before the first segment the modem sends "OK" and blank lines, so
+      // anything goes. After it, only line endings may sit between segments.
+      if (sawFirstSegment)
+      {
+        if (pPos == 0 && (c == '\r' || c == '\n') && gap.length() < 4)
+        {
+          gap += c;
+          continue;
+        }
+        Serial.printf("[HTTP] Framing lost at %u/%ld bytes (unexpected 0x%02X between segments)\n",
+                      (unsigned)total, contentLen, (uint8_t)c);
+        status = RangeReadStatus::FramingError;
+        break;
+      }
       pPos = (c == prefix[0]) ? 1 : 0;
       continue;
     }
@@ -742,60 +805,67 @@ inline long gsmHttpReadRange(const String &url, StreamCallback cb,
       if (!SerialGSM.available()) continue;
       c = SerialGSM.read();
       last = millis();
-      ls = millis();
       if (c == '\n') { gotNL = true; break; }
       line += c;
+      if (line.length() > 16) break;   // a real header is "<digits>\r"
     }
-    if (!gotNL)
+
+    line.trim();
+    bool numeric = gotNL && line.length() > 0;
+    for (size_t i = 0; i < line.length() && numeric; i++)
+      if (!isDigit(line[i])) numeric = false;
+
+    size_t segLen = numeric ? (size_t)line.toInt() : 0;
+    if (!numeric || segLen > (size_t)contentLen - total)
     {
-      Serial.println("[HTTP] Segment header timed out");
-      cleanExit = false;
+      Serial.printf("[HTTP] Framing lost at %u/%ld bytes (bad segment header)\n",
+                    (unsigned)total, contentLen);
+      status = RangeReadStatus::FramingError;
       break;
     }
 
-    int comma = line.indexOf(',');
-    String ns = (comma >= 0) ? line.substring(0, comma) : line;
-    ns.trim();
-
-    bool numeric = ns.length() > 0;
-    for (size_t i = 0; i < ns.length() && numeric; i++)
-      if (!isDigit(ns[i])) numeric = false;
-    if (!numeric)
+    if (sawFirstSegment)
     {
-      Serial.println("[HTTP] Malformed segment header: " + ns);
-      cleanExit = false;
+      if (!haveFirstGap)
+      {
+        firstGap = gap;
+        haveFirstGap = true;
+      }
+      else if (gap != firstGap)
+      {
+        Serial.printf("[HTTP] Framing lost at %u/%ld bytes (segment separator changed)\n",
+                      (unsigned)total, contentLen);
+        status = RangeReadStatus::FramingError;
+        break;
+      }
+    }
+    gap = "";
+
+    if (segLen == 0)
+    {
+      if (total == (size_t)contentLen)
+      {
+        done = true;   // "+HTTPREAD: 0" right after the last byte: clean end
+        continue;
+      }
+      Serial.printf("[HTTP] Modem ended body early at %u/%ld bytes\n", (unsigned)total, contentLen);
+      status = RangeReadStatus::Stalled;
       break;
     }
 
-    size_t segLen = (size_t)ns.toInt();
-    if (segLen == 0) moreSegments = false;   // "+HTTPREAD: 0" terminator
-    else segRemain = segLen;
+    sawFirstSegment = true;
+    segRemain = segLen;
   }
 
-  // Whether this call reached its natural end (contentLen satisfied, or the
-  // modem's own "+HTTPREAD: 0" terminator) or gave up early on a stall or a
-  // malformed header, the modem may still be mid-flight on bytes it already
-  // committed to sending for this request. Wait for real silence rather than
-  // the old single-shot "OK\r\n" text match, so none of that spillover is
-  // still sitting in the RX buffer when the caller's next AT command or the
-  // next ranged request starts reading.
-  drainSerialQuiet(400, 4000);
-  if (cleanExitOut) *cleanExitOut = cleanExit;
-  return (long)total;
+  // Let the modem finish whatever it was still sending for this request
+  // (the "+HTTPREAD: 0" terminator on success, the remainder of the body on
+  // failure) so it cannot leak into the next command's response.
+  drainSerialQuiet(300, 4000);
+
+  receivedOut = total;
+  return status;
 }
 
-// One-shot convenience wrapper: establishes a fresh session, reads once, and
-// leaves the session as-is afterward. Nothing in this firmware currently
-// needs this -- OTA downloads reuse one session across many chunks via
-// gsmHttpReadRange() directly -- but it is kept as the obvious single-call
-// entry point for any future caller that just wants one ranged read.
-inline long gsmHttpGetBody(const String &url, StreamCallback cb,
-                           unsigned long actionTimeout = 120000,
-                           unsigned long stallTimeout = 30000)
-{
-  if (!httpSetupSession()) return -1;
-  return gsmHttpReadRange(url, cb, actionTimeout, stallTimeout);
-}
 
 // ==================== OTA Check ====================
 
