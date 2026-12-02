@@ -498,8 +498,16 @@ void sendTelemetry()
   }
 
   JsonDocument doc;
-  if (deserializeJson(doc, response) == DeserializationError::Ok)
-    handleCommand(doc);
+  DeserializationError err = deserializeJson(doc, response);
+  if (err)
+  {
+    // The reply can carry an OTA offer, so an unparseable one is worth seeing.
+    Serial.printf("[MAIN] Telemetry reply unparseable: %s\n", err.c_str());
+    printEscaped("[MAIN] body:", response);
+    return;
+  }
+
+  handleCommand(doc);
 }
 
 // ==================== Command Polling ====================
@@ -538,6 +546,7 @@ void pollCommands()
   if (err)
   {
     Serial.printf("[CMD] JSON parse failed: %s\n", err.c_str());
+    printEscaped("[CMD] body:", response);
     return;
   }
 

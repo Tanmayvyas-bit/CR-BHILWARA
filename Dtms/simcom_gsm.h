@@ -346,23 +346,37 @@ inline bool parseHttpAction(const String &resp, int &outCode, long &outLen)
   return true;
 }
 
+// Prints modem output with control characters made visible, for diagnostics.
+inline void printEscaped(const char *label, const String &s, size_t maxLen = 160)
+{
+  Serial.print(label);
+  Serial.print(" \"");
+  for (size_t i = 0; i < s.length() && i < maxLen; i++)
+  {
+    char c = s[i];
+    if (c == '\r')               Serial.print("\\r");
+    else if (c == '\n')          Serial.print("\\n");
+    else if (c >= 32 && c < 127) Serial.print(c);
+    else                         Serial.printf("\\x%02X", (uint8_t)c);
+  }
+  if (s.length() > maxLen) Serial.print("...");
+  Serial.println("\"");
+}
+
 // Pulls a small text response body out of the modem buffer via AT+HTTPREAD.
 //
+// `bodyLen` is the length from "+HTTPACTION: <m>,<code>,<len>". A value of
+// 0 does NOT mean the body is empty: the modem reports 0 when it did not know
+// the length in advance, and the body can still be read. So 0 is treated as
+// unknown and up to 4 KB is requested.
+//
 // The modem replies "OK", then "+HTTPREAD: <len>" and the body, then
-// "+HTTPREAD: 0". It sends OK first, so the generic httpCmd() exit-on-OK
-// would stop before the body. This used to call httpCmd() with exit-on-OK
-// turned off, which always waited the full 3 s timeout, adding 3 s to every
-// telemetry POST and command poll. It now stops as soon as the
-// "+HTTPREAD: 0" terminator arrives.
+// "+HTTPREAD: 0". Reading stops at that terminator, or after 300 ms of
+// silence once body data has arrived, or after 3 s. (The old code always
+// waited the full 3 s, adding 3 s to every telemetry POST and command poll.)
 inline bool readHttpBody(String *responseBody, long bodyLen)
 {
   if (responseBody == nullptr) return true;
-
-  if (bodyLen == 0)
-  {
-    *responseBody = "";
-    return true;
-  }
 
   long want = (bodyLen > 0) ? bodyLen : 4096;
   if (want > 4096) want = 4096;
@@ -373,20 +387,31 @@ inline bool readHttpBody(String *responseBody, long bodyLen)
 
   String readResp;
   unsigned long start = millis();
+  unsigned long lastByte = millis();
   while (millis() - start < 3000)
   {
     while (SerialGSM.available())
+    {
       readResp += (char)SerialGSM.read();
+      lastByte = millis();
+    }
 
     if (readResp.indexOf("+HTTPREAD: 0\r\n") >= 0) break;
     if (readResp.endsWith("ERROR\r\n")) break;
+
+    // Body has started and the line has gone quiet: the modem is done even
+    // if it does not send the terminator.
+    if (readResp.indexOf("+HTTPREAD:") >= 0 && millis() - lastByte > 300) break;
   }
 
   int rIdx = readResp.indexOf("+HTTPREAD:");
-  if (rIdx < 0) return false;
-
-  int nl = readResp.indexOf("\r\n", rIdx);
-  if (nl < 0) return false;
+  int nl = (rIdx >= 0) ? readResp.indexOf("\r\n", rIdx) : -1;
+  if (nl < 0)
+  {
+    Serial.printf("[HTTP] No body in AT+HTTPREAD reply (declared length %ld)\n", bodyLen);
+    printEscaped("[HTTP] raw:", readResp);
+    return false;
+  }
 
   int endIdx = readResp.indexOf("\r\n+HTTPREAD: 0", nl + 2);
   int okIdx = readResp.indexOf("\r\nOK\r\n", nl + 2);
@@ -394,9 +419,22 @@ inline bool readHttpBody(String *responseBody, long bodyLen)
   if (endIdx >= 0 && okIdx >= 0) cut = (endIdx < okIdx) ? endIdx : okIdx;
   else if (endIdx >= 0) cut = endIdx;
   else if (okIdx >= 0) cut = okIdx;
-  if (cut < 0) return false;
+  else
+  {
+    // No terminator: take everything after the header, minus a trailing
+    // line ending.
+    cut = readResp.length();
+    while (cut > nl + 2 && (readResp[cut - 1] == '\r' || readResp[cut - 1] == '\n')) cut--;
+  }
 
   *responseBody = readResp.substring(nl + 2, cut);
+
+  if (responseBody->length() == 0)
+  {
+    Serial.printf("[HTTP] Empty body in AT+HTTPREAD reply (declared length %ld)\n", bodyLen);
+    printEscaped("[HTTP] raw:", readResp);
+    return false;
+  }
   return true;
 }
 
