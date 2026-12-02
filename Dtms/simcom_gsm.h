@@ -347,14 +347,41 @@ inline bool parseHttpAction(const String &resp, int &outCode, long &outLen)
 }
 
 // Pulls a small text response body out of the modem buffer via AT+HTTPREAD.
+//
+// The modem replies "OK", then "+HTTPREAD: <len>" and the body, then
+// "+HTTPREAD: 0". It sends OK first, so the generic httpCmd() exit-on-OK
+// would stop before the body. This used to call httpCmd() with exit-on-OK
+// turned off, which always waited the full 3 s timeout, adding 3 s to every
+// telemetry POST and command poll. It now stops as soon as the
+// "+HTTPREAD: 0" terminator arrives.
 inline bool readHttpBody(String *responseBody, long bodyLen)
 {
   if (responseBody == nullptr) return true;
 
+  if (bodyLen == 0)
+  {
+    *responseBody = "";
+    return true;
+  }
+
   long want = (bodyLen > 0) ? bodyLen : 4096;
   if (want > 4096) want = 4096;
 
-  String readResp = httpCmd("AT+HTTPREAD=0," + String(want), 3000, false);
+  drainSerial();
+  SerialGSM.print("AT+HTTPREAD=0,");
+  SerialGSM.println(want);
+
+  String readResp;
+  unsigned long start = millis();
+  while (millis() - start < 3000)
+  {
+    while (SerialGSM.available())
+      readResp += (char)SerialGSM.read();
+
+    if (readResp.indexOf("+HTTPREAD: 0\r\n") >= 0) break;
+    if (readResp.endsWith("ERROR\r\n")) break;
+  }
+
   int rIdx = readResp.indexOf("+HTTPREAD:");
   if (rIdx < 0) return false;
 

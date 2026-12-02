@@ -1,17 +1,15 @@
 // Chetrika Rayz DTMS -- 3-phase energy monitor with GSM telemetry and OTA.
 //
 // Hardware: ESP32 + 4x PZEM-004T v3 on one addressed Modbus bus (UART2),
-// SIMCom A7677S modem (UART1), 20x4 I2C LCD.
+// SIMCom A7677S modem (UART1). No display: status is on the serial console
+// (type H for commands).
 
 #define FW_VERSION "2.1.0"
 
-#include <stdarg.h>
 #include <esp_system.h>
 #include <Preferences.h>
 #include <ArduinoJson.h>
 #include <PZEM004Tv30.h>
-#include <Wire.h>
-#include <LiquidCrystal_I2C.h>
 
 #include "data_types.h"
 #include "firmware.h"
@@ -49,10 +47,6 @@ PZEM004Tv30 *const meters[4]     = { &phaseR, &phaseY, &phaseB, &neutral };
 PZEMData    *const readings[4]   = { &dataR, &dataY, &dataB, &dataN };
 const char  *const meterNames[4] = { "R Phase (0x01)", "Y Phase (0x02)", "B Phase (0x03)", "Neutral (0x04)" };
 
-// ==================== LCD ====================
-
-LiquidCrystal_I2C lcd(0x27, 20, 4);
-
 // ==================== Timers ====================
 
 unsigned long lastPzemRead = 0;
@@ -63,13 +57,13 @@ unsigned long lastHeartbeat = 0;
 unsigned long lastOtaCheck = 0;
 unsigned long lastGoodContact = 0;
 bool everConnected = false;
-int lastRejectStatus = 0;   // last 4xx seen from the API, surfaced on the LCD
+int lastRejectStatus = 0;   // last 4xx seen from the API, shown by the S command
 
 const unsigned long PZEM_READ_INTERVAL_MS  = 1000;
 
 // Telemetry cadence. This used to be 0, which made the device POST as fast as
 // the modem would accept -- several times a second, continuously. Besides the
-// cellular data cost it starved the meter reads and the display.
+// cellular data cost it starved the meter reads.
 //
 // Do not raise this much further without thinking about energy accuracy: the
 // backend integrates kWh as (last power sample x elapsed time), so the
@@ -83,8 +77,8 @@ const unsigned long OTA_CHECK_INTERVAL_MS  = 21600000UL;  // 6 h fallback poll
 
 // Restart if the server has been unreachable this long *after* having been
 // reachable at least once since boot. Guarding on everConnected matters: a
-// site with no coverage should keep working as a local meter display rather
-// than reboot-looping forever.
+// site with no coverage should keep reading its meters (serial S command)
+// rather than reboot-looping forever.
 const unsigned long SELF_HEAL_TIMEOUT_MS   = 900000UL;    // 15 min
 
 // Energy reset offsets (persisted, so a reset survives a power cycle)
@@ -174,110 +168,9 @@ const char *resetReasonName()
   }
 }
 
-// ==================== LCD Display ====================
-
-void initLCD()
-{
-  lcd.init();
-  lcd.backlight();
-  lcd.clear();
-}
-
-// Writes one space-padded 20-column line. Padding to full width means stale
-// characters from a longer previous value are always overwritten, so the
-// display never needs a flicker-inducing clear() between frames.
-//
-// The format attribute makes the compiler check these format strings the same
-// way it checks printf, which is worth having on a display whose output nobody
-// reads in CI.
-__attribute__((format(printf, 2, 3)))
-void lcdLine(uint8_t row, const char *fmt, ...)
-{
-  char line[21];
-
-  va_list ap;
-  va_start(ap, fmt);
-  vsnprintf(line, sizeof(line), fmt, ap);
-  va_end(ap);
-
-  size_t n = strlen(line);
-  while (n < 20) line[n++] = ' ';
-  line[20] = '\0';
-
-  lcd.setCursor(0, row);
-  lcd.print(line);
-}
-
-void lcdPhaseLine(uint8_t row, const char *label, const PZEMData &d)
-{
-  if (!d.valid)
-    lcdLine(row, "%s: no meter", label);
-  else
-    lcdLine(row, "%s:%.0fV %.2fA %.0fW", label, d.voltage, d.current, d.power);
-}
-
-void updateLCD()
-{
-  static unsigned long lastLCD = 0;
-  static unsigned long lastLCDPage = 0;
-  static int lcdPage = 0;
-
-  unsigned long now = millis();
-  if (now - lastLCD < 500) return;
-  lastLCD = now;
-
-  if (now - lastLCDPage >= 5000)
-  {
-    lcdPage = (lcdPage + 1) % 2;
-    lastLCDPage = now;
-  }
-
-  bool apiOk = (lastSend > 0) && (now - lastSend < (TELEMETRY_INTERVAL_MS * 3));
-
-  if (lcdPage == 0)
-  {
-    float pTot = (dataR.valid ? dataR.power : 0)
-               + (dataY.valid ? dataY.power : 0)
-               + (dataB.valid ? dataB.power : 0);
-
-    lcdPhaseLine(0, "R", dataR);
-    lcdPhaseLine(1, "Y", dataY);
-    lcdPhaseLine(2, "B", dataB);
-    lcdLine(3, "N:%.2fA Tot:%.0fW", dataN.valid ? dataN.current : 0.0f, pTot);
-  }
-  else
-  {
-    lcdLine(0, "ID:%s", deviceID.c_str());
-
-    // A server that is reachable but rejecting the payload looks identical to
-    // a dead link unless the status code is shown, so show it.
-    if (lastRejectStatus)
-      lcdLine(1, "GSM:%s API:ERR%d", gsmReady ? "OK" : "--", lastRejectStatus);
-    else
-      lcdLine(1, "GSM:%s API:%s", gsmReady ? "OK" : "--", apiOk ? "OK" : "--");
-
-    lcdLine(2, "FW:%s %s", FW_VERSION, FW_CHANNEL);
-    lcdLine(3, "Up:%lum Boot:%lu",
-            (unsigned long)(millis() / 60000UL), (unsigned long)bootCount);
-  }
-}
-
-// Progress display during the blocking OTA download, wired into ota.h via the
-// otaProgressCb hook so the operator can see the device is alive.
-void otaLcdProgress(int pct, const char *phase)
-{
-  char bar[19];
-  int filled = (pct * 18) / 100;
-  for (int i = 0; i < 18; i++) bar[i] = (i < filled) ? '#' : '.';
-  bar[18] = '\0';
-
-  lcdLine(0, "FIRMWARE UPDATE");
-  lcdLine(1, "%s %d%%", phase, pct);
-  lcdLine(2, "%s", bar);
-  lcdLine(3, "Do NOT power off");
-}
-
-OtaProgressFn otaProgressCb = otaLcdProgress;
+// ota.h requires this hook. There is no display, and ota.h already prints
+// progress to serial, so it stays unset.
+OtaProgressFn otaProgressCb = nullptr;
 
 // ==================== Network outcome bookkeeping ====================
 
@@ -367,10 +260,6 @@ void reportCommandResult(const String &commandId, bool executed, const String &d
 
 void rebootForOTA()
 {
-  lcdLine(0, "UPDATE COMPLETE");
-  lcdLine(1, "Rebooting...");
-  lcdLine(2, " ");
-  lcdLine(3, " ");
   Serial.println("[OTA] Rebooting into the new image");
   delay(OTA_REBOOT_DELAY_MS);
   ESP.restart();
@@ -542,7 +431,7 @@ void sendTelemetry()
   // A meter that did not answer reports null rather than a plausible-looking
   // zero. Today's backend coalesces null to 0 on write, so this changes
   // nothing in storage yet; it is here because the alternative is actively
-  // lying about a dead meter, and the serial dump and LCD do act on the flag.
+  // lying about a dead meter, and the serial status dump does act on the flag.
 #define FMT(ok, v, p) ((ok) ? String((v), (p)) : String("null"))
 
   float rE1 = dataR.valid ? max(0.0f, dataR.energy - energyOffsetR) : 0.0f;
@@ -584,6 +473,7 @@ void sendTelemetry()
 #undef FMT
 
   String response;
+  const unsigned long postStart = millis();
   HttpResult res = httpPost(API_DATA_PATH, payload, &response);
 
   if (!res.ok)
@@ -592,7 +482,9 @@ void sendTelemetry()
     return;
   }
 
-  Serial.println("[MAIN] Data sent OK");
+  // The duration matters: the interval can only be met if this stays well
+  // under TELEMETRY_INTERVAL_MS.
+  Serial.printf("[MAIN] Data sent OK (%.1f s)\n", (millis() - postStart) / 1000.0f);
   lastSend = millis();
   lastRejectStatus = 0;
   noteServerContact();
@@ -662,9 +554,6 @@ void selfHealCheck(unsigned long now)
 
   Serial.printf("[MAIN] No server contact for %lu min -- restarting to recover\n",
                 SELF_HEAL_TIMEOUT_MS / 60000UL);
-
-  lcdLine(0, "NO SERVER CONTACT");
-  lcdLine(1, "Restarting...");
   delay(2000);
   ESP.restart();
 }
@@ -689,6 +578,9 @@ void printStatus()
   Serial.print("Last send : ");
   if (lastSend) Serial.printf("%lu s ago\n", (millis() - lastSend) / 1000UL);
   else          Serial.println("never");
+
+  if (lastRejectStatus)
+    Serial.printf("API error : last request rejected with HTTP %d\n", lastRejectStatus);
 
   Serial.printf("E offsets : R=%.2f Y=%.2f B=%.2f kWh\n",
                 energyOffsetR, energyOffsetY, energyOffsetB);
@@ -804,24 +696,13 @@ void setup()
   Serial.println("==============================");
   Serial.println("Type H for serial commands");
 
-  Wire.begin();
-  Wire.setClock(100000);
-  initLCD();
-
-  lcdLine(0, "Chetrika Rayz DTMS");
-  lcdLine(1, "FW %s", FW_VERSION);
-  lcdLine(2, "ID:%s", deviceID.c_str());
-  lcdLine(3, "Reading meters...");
-
   PZEMSerial.begin(9600, SERIAL_8N1, 16, 17);
 
   // Meters are read before the modem is brought up: GSM init can block for
-  // the better part of a minute, and showing live readings during that wait
-  // tells the installer the CT wiring is right without waiting for the cloud.
+  // the better part of a minute, and type S during that wait shows live
+  // readings, so the installer can check CT wiring without the cloud.
   readAllMeters();
   lastPzemRead = millis();
-
-  lcdLine(3, "Starting modem...");
 
   SerialGSM.setRxBufferSize(16384);
   SerialGSM.begin(921600, SERIAL_8N1, GSM_RX, GSM_TX);
@@ -835,8 +716,6 @@ void setup()
   lastGoodContact = now;
   lastGSMRetry    = now;
   lastOtaCheck    = now;
-
-  lcdLine(3, gsmReady ? "GSM ready" : "GSM failed");
 }
 
 // ==================== Loop ====================
@@ -853,8 +732,6 @@ void loop()
     readAllMeters();
   }
 
-  updateLCD();
-
   // Modem recovery takes priority over everything that needs the network.
   if (!gsmReady)
   {
@@ -868,18 +745,42 @@ void loop()
     return;
   }
 
-  // At most one HTTP transaction per pass. The modem serialises them anyway,
-  // and firing telemetry, a command poll and a heartbeat back to back (each
-  // able to block for up to a minute) stalls the meter reads and the display.
+  // At most one HTTP transaction per pass. The modem handles one at a time
+  // anyway, and firing several back to back stalls the meter reads.
   //
-  // Every timer is stamped on completion rather than before the call. Stamping
-  // beforehand means a round trip slower than its own interval leaves the task
-  // permanently due, so the branches below it never get a turn -- which would
-  // starve exactly the command poll that delivers restart and reset_energy.
-  if (now - lastSendAttempt >= TELEMETRY_INTERVAL_MS)
+  // Telemetry runs on a fixed grid: each send is due TELEMETRY_INTERVAL_MS
+  // after the previous one STARTED. The old code measured from when the
+  // previous send FINISHED, so every POST's own duration (several seconds over
+  // cellular) was added to the gap, giving 17-24 s instead of 10 s.
+  //
+  // A fixed grid on its own could starve the other tasks if POSTs ever take
+  // longer than the interval, because telemetry would then always be due. So
+  // a command poll or heartbeat that is overdue by a full extra interval runs
+  // before telemetry. That delays one telemetry send; the grid keeps the
+  // following ones on schedule.
+  const bool pollStarved      = now - lastCommandPoll >= 2 * COMMAND_INTERVAL_MS;
+  const bool heartbeatStarved = now - lastHeartbeat   >= 2 * HEARTBEAT_INTERVAL_MS;
+
+  if (pollStarved)
   {
+    pollCommands();
+    lastCommandPoll = millis();
+  }
+  else if (heartbeatStarved)
+  {
+    sendHeartbeat();
+    lastHeartbeat = millis();
+  }
+  else if (now - lastSendAttempt >= TELEMETRY_INTERVAL_MS)
+  {
+    // Advance by exactly one interval to stay on the grid. If more than one
+    // interval was missed (modem outage, OTA, a long command), restart the
+    // grid from now instead of firing a burst of catch-up sends.
+    lastSendAttempt += TELEMETRY_INTERVAL_MS;
+    if (now - lastSendAttempt >= TELEMETRY_INTERVAL_MS)
+      lastSendAttempt = now;
+
     sendTelemetry();
-    lastSendAttempt = millis();
   }
   else if (now - lastCommandPoll >= COMMAND_INTERVAL_MS)
   {

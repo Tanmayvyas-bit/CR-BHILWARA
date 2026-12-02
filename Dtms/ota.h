@@ -47,8 +47,8 @@ extern String otaStatus;
 #define OTA_TOTAL_TIMEOUT_MS 2700000UL   // 45 min
 #endif
 
-// Optional progress hook so the LCD can show download state. Called between
-// chunks only, never while the modem is streaming.
+// Optional progress hook for a display or status LED. Called between chunks
+// only, never while the modem is streaming. May be null.
 typedef void (*OtaProgressFn)(int pct, const char *phase);
 extern OtaProgressFn otaProgressCb;
 
