@@ -6,19 +6,78 @@
 // ============================================================
 // SWAPPER RELAY + FEEDBACK CONTROL
 // All pins/timing come from firmware.h.
+//
+// Switching (switchToPhase) is break-before-make: all relays off, wait the
+// switch delay, confirm every contactor has released, then close the new
+// one and confirm its feedback. It refuses to close a contactor while any
+// other one still reads closed, so a stuck contactor cannot cause a
+// phase-to-phase short during a swap.
+//
+// Between swaps, monitorFeedback() compares the feedback inputs with the
+// commanded phase and records a fault when they disagree for longer than
+// FEEDBACK_MISMATCH_DEBOUNCE_MS. Faults are reported (telemetry `fault`
+// and `fault_reason`, the serial STATUS command) and stay latched until
+// cleared. Monitoring does not switch relays on its own.
 // ============================================================
 
 extern unsigned long switchDelayMs;
 extern char activePhase;
 
+enum class RelayFault
+{
+  None,
+  ReleaseFailed,   // during a swap, a contactor stayed closed after its relay was released
+  CloseFailed,     // during a swap, the new contactor's feedback never appeared
+  DroppedOut,      // between swaps, the commanded contactor's feedback went off
+  UnexpectedOn,    // between swaps, a contactor that should be open reads closed
+  OutputConflict   // more than one relay output was on (all relays were switched off)
+};
+
+struct RelayFaultState
+{
+  RelayFault kind = RelayFault::None;
+  char phase = 'N';          // the contactor the fault is about
+  unsigned long atMs = 0;
+};
+
+inline RelayFaultState &relayFault()
+{
+  static RelayFaultState f;
+  return f;
+}
+
+inline bool faultActive() { return relayFault().kind != RelayFault::None; }
+
+inline void latchFault(RelayFault kind, char phase)
+{
+  RelayFaultState &f = relayFault();
+  if (f.kind == kind && f.phase == phase) return;
+  f.kind = kind;
+  f.phase = phase;
+  f.atMs = millis();
+}
+
+// Human-readable fault description, used in telemetry and command results.
+inline String faultReason()
+{
+  const RelayFaultState &f = relayFault();
+  String p = String(f.phase);
+  switch (f.kind)
+  {
+    case RelayFault::None:           return "";
+    case RelayFault::ReleaseFailed:  return p + " contactor did not release";
+    case RelayFault::CloseFailed:    return p + " contactor did not close";
+    case RelayFault::DroppedOut:     return p + " contactor dropped out";
+    case RelayFault::UnexpectedOn:   return p + " contactor closed but not commanded";
+    case RelayFault::OutputConflict: return "more than one relay output on";
+  }
+  return "unknown fault";
+}
+
 inline void initRelays()
 {
     // Latch the OFF level into the output register BEFORE switching the
-    // pin to OUTPUT mode. On most MCUs (including ESP32) digitalWrite()
-    // can be called on a pin still in INPUT mode; it just preloads the
-    // output register. Doing this first (rather than pinMode() first)
-    // removes the brief window where the pin could otherwise settle to an
-    // undriven/undefined level while the relay driver is already enabled.
+    // pin to OUTPUT mode, so the relay inputs never see an undefined level.
     digitalWrite(RELAY_R_PIN, HIGH);
     digitalWrite(RELAY_Y_PIN, HIGH);
     digitalWrite(RELAY_B_PIN, HIGH);
@@ -27,6 +86,7 @@ inline void initRelays()
     pinMode(RELAY_Y_PIN, OUTPUT);
     pinMode(RELAY_B_PIN, OUTPUT);
 
+    // External pull-ups on the board; these pins have no internal ones.
     pinMode(FB_R, INPUT);
     pinMode(FB_Y, INPUT);
     pinMode(FB_B, INPUT);
@@ -72,6 +132,15 @@ inline bool verifyPhaseFeedback(char phase)
     return false;
 }
 
+// The first contactor that reads closed, other than `except`, or 'N'.
+inline char firstClosedExcept(char except)
+{
+    if (except != 'R' && feedbackR_ON()) return 'R';
+    if (except != 'Y' && feedbackY_ON()) return 'Y';
+    if (except != 'B' && feedbackB_ON()) return 'B';
+    return 'N';
+}
+
 inline int countRelaysOn()
 {
     int count = 0;
@@ -81,12 +150,14 @@ inline int countRelaysOn()
     return count;
 }
 
+// Last line of defence: more than one relay output on is never allowed.
 inline bool safetyCheck()
 {
     if (countRelaysOn() > 1)
     {
-        Serial.println("[FAULT] Multiple relay outputs ON");
+        Serial.println("[FAULT] Multiple relay outputs ON -- all relays OFF");
         allRelaysOff();
+        latchFault(RelayFault::OutputConflict, 'N');
         return false;
     }
 
@@ -115,14 +186,17 @@ inline bool switchToPhase(char phase)
 
     if (!verifyAllFeedbackOff())
     {
-        Serial.println("[FAULT] Existing contactor did not release");
+        char stuck = firstClosedExcept('N');
+        Serial.printf("[FAULT] %c contactor did not release -- not closing another phase\n", stuck);
         allRelaysOff();
+        latchFault(RelayFault::ReleaseFailed, stuck);
         return false;
     }
 
     if (phase == 'N')
     {
         Serial.println("[SWAPPER] All phases OFF");
+        relayFault() = RelayFaultState();   // verified all open: state is consistent
         return true;
     }
 
@@ -136,6 +210,7 @@ inline bool switchToPhase(char phase)
     {
         Serial.println("[FAULT] Relay interlock violation");
         allRelaysOff();
+        latchFault(RelayFault::OutputConflict, 'N');
         return false;
     }
 
@@ -145,6 +220,7 @@ inline bool switchToPhase(char phase)
         if (verifyPhaseFeedback(phase))
         {
             activePhase = phase;
+            relayFault() = RelayFaultState();   // verified: state is consistent
             Serial.print("[SWAPPER] Phase verified: ");
             Serial.println(activePhase);
             return true;
@@ -152,9 +228,61 @@ inline bool switchToPhase(char phase)
         delay(20);
     }
 
-    Serial.println("[FAULT] Feedback not confirmed");
+    Serial.printf("[FAULT] %c contactor did not close -- all relays OFF\n", phase);
     allRelaysOff();
+    latchFault(RelayFault::CloseFailed, phase);
     return false;
+}
+
+// Call every loop pass. Records a fault when the feedback has disagreed with
+// the commanded phase for FEEDBACK_MISMATCH_DEBOUNCE_MS. Report-only: it
+// does not switch any relay.
+inline void monitorFeedback()
+{
+    static unsigned long mismatchSince = 0;
+    static bool mismatching = false;
+
+    if (verifyPhaseFeedback(activePhase))
+    {
+        mismatching = false;
+        return;
+    }
+
+    unsigned long now = millis();
+    if (!mismatching)
+    {
+        mismatching = true;
+        mismatchSince = now;
+        return;
+    }
+    if (now - mismatchSince < FEEDBACK_MISMATCH_DEBOUNCE_MS) return;
+
+    // Keep the first fault until it is cleared: a failed swap followed by the
+    // mismatch it leaves behind is one problem, and the first record (for
+    // example "did not release") says more about its cause.
+    if (faultActive()) return;
+
+    // A contactor that should be open reads closed takes precedence: it is
+    // the case that could short two phases if another one closes.
+    char unexpected = firstClosedExcept(activePhase);
+
+    if (unexpected != 'N')
+        latchFault(RelayFault::UnexpectedOn, unexpected);
+    else if (activePhase != 'N')
+        latchFault(RelayFault::DroppedOut, activePhase);
+
+    if (faultActive())
+        Serial.println("[FAULT] " + faultReason());
+}
+
+// Clears a latched fault if the feedback now matches the commanded phase.
+// Does not switch relays. Returns false (fault kept) if it still disagrees.
+inline bool clearFault()
+{
+    if (!verifyPhaseFeedback(activePhase))
+        return false;
+    relayFault() = RelayFaultState();
+    return true;
 }
 
 inline void printRelayStatus()
@@ -178,6 +306,9 @@ inline void printRelayStatus()
     Serial.println(feedbackY_ON() ? "ON" : "OFF");
     Serial.print("B Feedback: ");
     Serial.println(feedbackB_ON() ? "ON" : "OFF");
+
+    Serial.print("Fault: ");
+    Serial.println(faultActive() ? faultReason() : String("none"));
 
     Serial.println("====================================");
 }

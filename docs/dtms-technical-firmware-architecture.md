@@ -1,373 +1,177 @@
-# DTMS Technical Firmware Architecture
+# DTMS Firmware Architecture
 
-## 1. Purpose and Scope
+This describes the DTMS firmware in [`Dtms/`](../Dtms). That folder is the only source of the DTMS firmware. The `include/` folder at the repository root is an older set of headers that no sketch compiles, and it does not match `Dtms/`. Do not edit DTMS code there.
 
-This document describes the firmware architecture for the DTMS (Distribution/Device Telemetry Management System) implemented across the master controller and the slave meter aggregation node. The design targets ESP32-based controller boards with multiple PZEM-004T/V30 energy meters, GSM connectivity, local I2C bus communication, serial diagnostics, and cloud-based firmware and command orchestration.
+## 1. What the device does
 
-The architecture is structured around two main firmware roles:
-
-- Master controller: collects power data, handles GSM/cloud communication, polls commands, and orchestrates OTA updates.
-- Slave node: reads multiple PZEM meters over a single UART bus and exposes the measured values over I2C to the master.
-
----
-
-## 2. High-Level System Topology
+One ESP32 reads four PZEM-004T v3 energy meters (R, Y and B phases plus neutral), sends the readings to the backend over a SIMCom A7677S cellular modem every 10 seconds, and accepts remote commands and over-the-air (OTA) firmware updates. Local status is available on the USB serial console.
 
 ```mermaid
-flowchart TD
-    A[4 x PZEM-004T/V30 meters] --> B[Slave MCU / UART bus]
-    B --> C[I2C bus]
-    C --> D[Master MCU / ESP32]
-    D --> E[GSM modem / cellular network]
-    D --> F[Cloud API / backend]
-    D --> G[Local LCD + Serial diagnostics]
-    F --> H[Device command queue]
-    F --> I[Firmware update service]
+flowchart LR
+    M[4 x PZEM-004T v3] -- Modbus, UART2 --> E[ESP32]
+    E -- AT commands, UART1 --> G[A7677S modem]
+    G -- HTTPS over cellular --> B[Backend API]
+    E -- USB serial --> S[Serial console]
 ```
 
-### Functional viewpoint
-
-- The slave firmware abstracts all low-level PZEM meter polling and meter cache management.
-- The master firmware coordinates system health, telemetry upload, command polling, OTA, and user-facing display states.
-- The common data model is shared through the include layer to keep sensor reading and metadata definitions unified.
-
----
-
-## 3. Firmware Layout
-
-```text
-ChetrikaRayz/
-├── include/
-│   ├── data_types.h        # Shared sensor payload structure and safe math helpers
-│   ├── device_id.h         # ESP32 device ID generation
-│   ├── firmware.h          # Firmware constants, API paths, versioning, server endpoints
-│   ├── i2c_master.h        # Master-side I2C behavior and request logic
-│   ├── i2c_slave.h         # Slave-side I2C receive/request handlers
-│   ├── lcd_display.h       # LCD display logic
-│   ├── ota.h               # OTA update orchestration
-│   ├── pzem_local.h        # Local PZEM reading helpers
-│   ├── pzem_slave.h        # Slave PZEM read cycle and cache management
-│   ├── serial_print.h      # Diagnostics formatting
-│   ├── simcom_gsm.h        # GSM modem init and HTTP transport
-│   ├── swapper_relay.h     # Relay control hooks
-│   └── swapper_wifi.h      # Optional connectivity helpers
-├── main_master/
-│   └── main_master.ino     # Master controller firmware entry point
-├── main_slave/
-│   └── main_slave.ino      # Slave meter acquisition firmware entry point
-├── swapper/
-│   └── swapper.ino         # Special-purpose relay/swapper firmware
-├── test_server/
-│   └── test_server.ino     # Local smoke-test or mock server tooling
-├── docs/
-│   └── dtms-technical-firmware-architecture.md
-└── website/
-    └── backend + frontend
-```
+## 2. Hardware and pins
 
----
+| Function | ESP32 pins | Settings |
+|---|---|---|
+| PZEM bus (UART2) | RX 16, TX 17 | 9600 baud. All 4 meters share the bus, addressed 0x01 (R), 0x02 (Y), 0x03 (B), 0x04 (neutral) |
+| Modem (UART1) | RX 25, TX 26 | 921600 baud (falls back to 115200 and upgrades), 16 KB RX buffer |
+| Serial console | USB | 115200 baud |
 
-## 4. Shared Platform Model
+Current, power and energy are multiplied by `CT_RATIO` (40, in `data_types.h`) for the current transformers.
 
-### 4.1 Common sensor data contract
+## 3. Files
 
-The foundational shared structure lives in [include/data_types.h](../include/data_types.h). It defines a uniform power-data structure for all phase readings and neutral measurements:
+| File | Contents |
+|---|---|
+| `Dtms.ino` | Version, scheduling loop, meter reading, telemetry, commands, serial console, self-restart |
+| `firmware.h` | Version fallback, board type, modem pins, server URL, API key, APN and endpoint paths |
+| `simcom_gsm.h` * | Modem bring-up, HTTP POST/GET over AT commands, response parsing, streaming download |
+| `ota.h` * | OTA download, verification, device-type check and flashing, plus the update check |
+| `watchdog.h` * | Task watchdog setup for Arduino-ESP32 core 2.x and 3.x/4.x |
+| `device_id.h` * | 12-hex-digit device ID from the ESP32's factory MAC address |
+| `data_types.h` | Meter reading structure and `CT_RATIO` |
+| `serial_print.h` | Meter reading printout for the serial console |
 
-- voltage
-- current
-- power
-- energy
-- frequency
-- pf
+\* Shared with the swapper firmware. Arduino only compiles files inside a sketch's own folder, so `Dtms/` and `swapper/` each hold an identical copy, and `tests/check_shared.sh` (run by CI) fails if they differ. To change one, edit it in either folder and copy it to the other. Board-specific settings (`GSM_RX`, `GSM_TX`, `FW_DEVICE_TYPE`) live in each sketch's `firmware.h`.
 
-It also defines a helper for rejecting invalid numeric values (
-`safeValue()`
-), which protects the master and slave software from NaN-driven faults and invalid telemetry bursts.
+## 4. Start-up
 
-### 4.2 Firmware and API configuration
+1. Arm the task watchdog (section 8).
+2. Load persistent state from NVS: boot counter and energy offsets.
+3. Read all four meters once, so `S` on the console shows readings while the modem starts.
+4. Bring up the modem: find the baud rate, wait for the SIM, wait for network registration (up to about 100 s), activate the data connection, start the HTTP service.
 
-The firmware constants are centralized in [include/firmware.h](../include/firmware.h):
+When the power supply is switched on, the ESP32 and the modem start together, and the A7677S needs roughly 10-20 s before it answers. So the first bring-up keeps probing at 921600 and 115200 baud for up to 30 s (`GSM_BOOT_TIMEOUT_MS`), reopening the port at each rate, and waits up to 20 s for the SIM. A USB serial monitor hides this: opening the port resets the ESP32 long after the modem has booted.
 
-- `FW_VERSION`
-- `FW_CHANNEL`
-- `API_SERVER`
-- `DEVICE_API_KEY`
-- endpoint paths for telemetry, firmware checks, firmware status, and command retrieval
+If the modem fails, the device keeps reading meters and retries the modem every 30 s.
 
-This allows version-controlled deployment and keeps the device firmware tied to a central backend contract.
+## 5. Main loop and timing
 
-### 4.3 Device identity
+The loop reads the meters every second and runs at most one network request per pass. The modem handles one request at a time, and each takes 3 to 5 s over cellular.
 
-[include/device_id.h](../include/device_id.h) produces a stable unique identifier from the ESP32 manufacturing MAC address. The solution uses a 12-character hex ID, which is then embedded into telemetry and command requests for server-side device correlation.
+| Task | Interval | Notes |
+|---|---|---|
+| Meter read | 1 s | Delayed while a network request is in progress |
+| Telemetry (`POST /api/data`) | 10 s | Fixed schedule measured from the start of the previous send |
+| Command poll (`GET /api/commands/:id`) | 30 s | |
+| Heartbeat (`POST /api/heartbeat`) | 60 s | |
+| Firmware check (`POST /api/iot/firmware/check`) | 6 h | Fallback for OTA commands missed while offline |
+| Modem retry | 30 s | Only while the modem is down |
 
----
+Telemetry runs on a fixed schedule: each send is due 10 s after the previous one started, so request time is not added to the interval. If more than one slot is missed (modem outage, OTA), the schedule restarts from that moment instead of sending a burst. A command poll or heartbeat that is overdue by a full extra interval runs before telemetry, so a slow network cannot starve them. The serial line `[MAIN] Data sent OK (3.2 s)` shows each POST's duration; the 10 s interval can only be met while that stays well under 10 s.
 
-## 5. Master Firmware Architecture
+The backend calculates energy from power and the real time between readings, so small variations in the interval do not affect kWh totals.
 
-The master firmware entry point is [main_master/main_master.ino](../main_master/main_master.ino). Its role is to act as the host intelligence layer for the entire DTMS installation.
+## 6. Talking to the backend
 
-### 5.1 Core responsibilities
+All requests go to `API_SERVER` over HTTPS through the modem. The device authenticates with `DEVICE_API_KEY` in the `api_key` query parameter.
 
-The master firmware is responsible for:
+**Telemetry** sends `v1..v3`, `i1..i3`, `p1..p3`, `e1..e3`, `f1..f3`, `pf1..pf3` and `i_n`. A meter that does not answer is sent as `null`.
 
-1. Initializing serial, I2C, LCD, and the PZEM bus.
-2. Discovering the device identity and loading firmware context.
-3. Connecting through GSM modem using `initGSM()`.
-4. Reading all meters or consuming slave-derived readings.
-5. Formatting power telemetry packets.
-6. Uploading telemetry to the backend API.
-7. Polling commands from the server.
-8. Dispatching command actions such as restart, reset energy, and OTA.
-9. Presenting human-readable status on the LCD and serial console.
+**Heartbeat** sends firmware version, free memory, uptime, signal strength in dBm (`AT+CSQ`), reset reason and boot count.
 
-### 5.2 Master runtime loop
+**Failed requests.** A 4xx response means the server is reachable but rejected the request (for example a wrong API key, or a reading over the backend's 300 V / 200 A limit). The modem is left running and the status code is shown by the `S` console command. Anything else (no response, timeout, 5xx) is treated as a link failure and the modem is restarted.
 
-The master loop performs a set of periodic background tasks:
+**Reading responses.** The modem's `+HTTPACTION` line reports a body length, but reports 0 when it does not know the length in advance. 0 is treated as unknown, and up to 4 KB is read.
 
-- serial command handling
-- meter reads
-- telemetry upload
-- GSM retry state
-- command polling
-- heartbeat transmission
-- LCD refresh
+## 7. Remote commands
 
-The timing is intentionally modular and uses millisecond-based intervals, such as:
+Commands arrive in the command poll reply, as `{"command":{"id","type","params"}}`. Each one is acknowledged with `POST /api/commands/:id/result` as `executed` or `failed`.
 
-- `PZEM_READ_INTERVAL_MS`
-- `SEND_INTERVAL_MS`
-- `COMMAND_INTERVAL_MS`
-- `GSM_RETRY_INTERVAL_MS`
-- `HEARTBEAT_INTERVAL_MS`
+| Command | Action |
+|---|---|
+| `restart` | Acknowledge, then reboot |
+| `ota` | Download, verify and install the firmware in `params`, then reboot (section 8) |
+| `reset_energy` | Zero the device's energy offsets (saved to NVS) and call `POST /api/iot/reset-energy`. Reported as `failed` if the server reset fails |
+| `clear_logs` | Clear local counters |
+| `sync_time` | Report the modem's network time. Reported as `failed` if the modem has no network time yet (it reports a 1970 date until then) |
+| Phase-swapper commands | Acknowledged as `failed`, unsupported on DTMS |
 
-This creates a cooperative state machine rather than a blocking single-threaded flow.
+## 8. OTA updates
 
-### 5.3 Telemetry generation
+### How an update arrives
 
-The master firmware builds a JSON payload with per-phase measurements for:
+- **Command poll:** an `ota` command with `firmware_url`, `version`, `size` and `sha256` in `params`.
+- **Telemetry reply:** `POST /api/data` takes any pending `ota` command and returns it in its own reply as `{firmware_url, version, size, sha256}`. Because telemetry runs more often than the command poll, most OTA commands arrive this way.
+- **6-hourly check:** if the server's latest build on the `stable` channel has a higher version than `FW_VERSION`, it is installed.
 
-- R phase
-- Y phase
-- B phase
-- neutral current
+### Download and verification
 
-The payload includes:
+The image is downloaded in 32 KB chunks using the backend's `?start=&end=` byte ranges. For each chunk:
 
-- device ID
-- firmware version
-- power values
-- current values
-- voltage values
-- frequency
-- power factor
-- energy counters after offset adjustment
+1. The chunk is received into RAM only. Nothing else (flash writes, serial printing) happens while the modem is sending, because a flash write briefly stops the UART interrupt and lost bytes would corrupt the image.
+2. The chunk is checked: the modem's segment framing must be intact and the length must match the requested range. A single lost byte is detected.
+3. If the check fails, the chunk is discarded and fetched again from the same offset (up to 5 times). If it passes, it is added to the SHA-256 and written to flash.
 
-The cloud-facing payload is transmitted using `httpPost()` to a backend API endpoint defined in the firmware configuration.
+After the last chunk, the SHA-256 of the whole image must match the server's. An image without a SHA-256, or with a mismatch, is never booted. A failed attempt is retried from the start up to 3 times. One attempt is limited to 45 minutes, under the backend's 1-hour download link lifetime. Progress and results are reported to `POST /api/iot/firmware/status`.
 
-### 5.4 Command handling model
+### Device-type check
 
-The firmware accepts command objects returned by the API and dispatches locally:
+The website keeps DTMS and swapper builds in one list and picks updates by channel and version only, so it can offer a board the other board's firmware. Every build contains the marker `CRZ-FW-DEVICE:<type>;` (`DTMS` or `SWAPPER`, set by `FW_DEVICE_TYPE` in `firmware.h`), and an image is installed only if it contains this board's marker. The check runs after the SHA-256 check, on the whole image, so a marker anywhere in the image (including across chunk boundaries) is found.
 
-- `restart`
-- `ota`
-- `reset_energy`
+A refused image is not retried, and its SHA-256 is stored (`dtms-ota/rejsha`) so the 6-hourly check does not download it again. Builds from before this check (v2.2.1 and older) have no marker, so a board running v2.2.2 or later will not install them.
 
-This pattern enables remote orchestration without requiring on-site access. OTA commands include URL, target version, and payload size; the firmware then invokes `performOTA()` from the OTA support layer.
+### Reinstall guard
 
-### 5.5 GSM/HTTP transport model
+The device stores the SHA-256 of the last image it installed over the air (NVS namespace `dtms-ota`). The 6-hourly check skips an image with that SHA-256. Without this, a build uploaded with a higher version label than the `FW_VERSION` compiled into it would be reinstalled every 6 hours forever. An `ota` command from the website is not affected, so a deliberate reinstall still works.
 
-The master uses a GSM modem abstraction layer (`include/simcom_gsm.h`) to establish connectivity and issue HTTP requests. Failures trigger a fallback path that sets `gsmReady` to false and schedules another retry after a configured interval.
+## 9. Reliability
 
-This is a resilience-oriented design: the device may continue reading local sensors even while the network is degraded, but it suppresses cloud actions until the modem recovers.
+| Mechanism | What it covers |
+|---|---|
+| Timeouts on every modem wait | No modem reply can block the loop indefinitely |
+| Task watchdog (120 s) | A hang anywhere, including inside a library call. The ESP32 reboots and the next heartbeat reports `task_wdt`. Long waits feed the watchdog; the longest gap between feeds measured in tests is under 8 s |
+| Self-restart after 15 min without server contact | A modem or network state that restarting the modem does not fix. Only after the device has reached the server at least once since boot, so a site without coverage keeps reading meters instead of rebooting repeatedly |
+| 4xx handling | A rejected request does not restart the modem (section 6) |
 
-### 5.6 LCD and diagnostics
+## 10. Saved settings (NVS)
 
-The LCD is used for a compact operational display rather than a full HMI. It cycles between:
+| Namespace / key | Contents |
+|---|---|
+| `dtms/boots` | Boot counter, sent in heartbeats |
+| `dtms/eoffR`, `eoffY`, `eoffB` | Energy offsets set by `reset_energy` |
+| `dtms-ota/sha` | SHA-256 of the last image installed over the air |
+| `dtms-ota/rejsha` | SHA-256 of the last image refused as built for another board type |
 
-- phase voltage/current/power summary
-- device status and network health
+## 11. Serial console
 
-The serial console supports operator commands such as:
+115200 baud. Type `H` for help.
 
-- S: full status dump
-- A1..A4: meter address programming
-- H: help
+| Command | Action |
+|---|---|
+| `S` | Status: version, modem, signal, boot count, uptime, memory, last send, last API error, all meter readings |
+| `T` | Send telemetry now |
+| `O` | Run the firmware update check now |
+| `G` | Restart the modem |
+| `RY` | Reset energy counters on the device and the server |
+| `A1`..`A4` | Set the Modbus address of the only meter connected (commissioning) |
 
-This creates a useful service/debugging path during commissioning and maintenance.
+## 12. Releasing a new version
 
----
+1. Raise `FW_VERSION` at the top of `Dtms.ino` so it is higher than every build on the website's `stable` channel. Boards only install a build on their own if its version is higher than the one they run.
+2. Run the tests (section 13).
+3. In the Arduino IDE: **Sketch → Export Compiled Binary**. Use the `.bin` without `bootloader`, `partitions` or `merged` in its name.
+4. Website → Firmware → Upload New, with the same version number on the `stable` channel. It becomes the latest build.
+5. Push an `ota` command to one board first and confirm it reports the new version. Other boards pick it up within 6 hours, or immediately through an `ota` command.
 
-## 6. Slave Firmware Architecture
+Use the `beta` channel for test builds. Boards only check `stable`, so a beta build is only installed through an `ota` command that names its version. Never upload swapper builds on `stable` (the swapper uses `rc`); a swapper build marked latest on `stable` would be refused by every DTMS board, and DTMS boards would get no update until the next DTMS upload.
 
-The slave firmware is implemented in [main_slave/main_slave.ino](../main_slave/main_slave.ino). Its primary role is to act as one local PZEM bus controller and expose readings to the master over I2C.
+## 13. Tests
 
-### 6.1 Slave design goals
+`tests/run.sh` builds the real DTMS and swapper firmware against host stand-ins for the Arduino core and a simulated A7677S modem, then runs each scenario from a fresh boot. Time is simulated, so ten minutes of firmware time run in under a second. It needs Linux (or WSL), `g++` and `libssl-dev`. `tests/run.sh dtms` runs only the DTMS suite.
 
-The slave is optimized to:
+The DTMS tests cover OTA on a clean link, lost bytes in many positions, an image that cannot be downloaded, a missing SHA-256, the reinstall guard and the device-type check; telemetry timing on normal and slow networks; modem replies without a length or terminator; modem start-up after power-on; and the watchdog feed gaps. They were checked against older revisions of the firmware and fail on the bugs those revisions had.
 
-- read all connected PZEM devices through one UART bus
-- maintain a cached reading dataset for each meter
-- serve the latest readings over I2C when the master requests them
-- expose a simple serial interface for commissioning and diagnosis
+The GitHub workflow `.github/workflows/dtms-firmware.yml` runs the tests, checks the shared files are identical, and compiles both sketches on Arduino-ESP32 cores 2.0.17, 3.3.13 and 4.0.0 for every change under `Dtms/`, `swapper/` or `tests/`.
 
-### 6.2 Key components
+## 14. Known limitations
 
-The implementation relies on modules from:
-
-- [include/pzem_slave.h](../include/pzem_slave.h): establishes meter scan/read loop and cached data model
-- [include/i2c_slave.h](../include/i2c_slave.h): handles `Wire.onReceive()` and `Wire.onRequest()` callbacks
-- [include/serial_print.h](../include/serial_print.h): formats debug output
-
-### 6.3 Multi-meter bus abstraction
-
-The slave firmware treats the bus as a single UART bus carrying several addressed PZEM-004T/V30 devices. The software maintains a meter cache array keyed by slot:
-
-- R phase (0x01)
-- Y phase (0x02)
-- B phase (0x03)
-- neutral (0x04)
-
-The cache is refreshed periodically using a loop that reads and stores sensor state for each meter.
-
-### 6.4 I2C master/slave interaction
-
-The slave acts as an I2C peripheral. It receives requests from the master and responds with the latest cached measurement records. This separation is important because it offloads the time-critical UART meter polling from the master and keeps the master firmware simpler and less fragile.
-
----
-
-## 7. Inter-Device Communication Model
-
-### 7.1 Master-to-slave
-
-The master uses I2C as a local control and data loop. This is the correct pattern for a multi-meter bus because the slave can continuously poll the UART-attached meters while the master remains focused on GSM and cloud operations.
-
-### 7.2 Slave-to-meters
-
-The slave firmware interacts with the PZEM UART bus with unique addresses, polling each device one by one and updating the internal cache. This avoids the need for a separate MCU per meter and minimizes the wiring footprint.
-
-### 7.3 Master-to-cloud
-
-The master sends aggregated telemetry to the backend over GSM HTTP and receives command payloads from the same API. This provides remote observability and control through a single data plane.
-
----
-
-## 8. Data Flow Architecture
-
-### 8.1 Normal telemetry flow
-
-```text
-PZEM meter(s)
-   -> Slave UART polling
-   -> local meter cache
-   -> I2C read request from master
-   -> master aggregation
-   -> JSON telemetry payload
-   -> GSM HTTP POST
-   -> backend API
-```
-
-### 8.2 Remote command flow
-
-```text
-Backend / cloud
-   -> command API payload
-   -> GSM HTTP GET / command poll
-   -> master JSON parser
-   -> command dispatcher
-   -> local action (restart / OTA / reset energy)
-```
-
-### 8.3 OTA flow
-
-```text
-Backend firmware registry
-   -> master checks latest firmware
-   -> OTA URL + version + size sent via command
-   -> OTA module downloads binary
-   -> flash update process
-   -> restart with new version
-```
-
----
-
-## 9. Software Components by Responsibility
-
-| Layer | Responsibilities | Primary files |
-| --- | --- | --- |
-| Shared definitions | Sensor schema, device ID, firmware constants | include/data_types.h, include/device_id.h, include/firmware.h |
-| Meter abstraction | Local meter reading, validation, conversion | include/pzem_local.h, include/pzem_slave.h |
-| Communication | I2C, GSM modem, HTTP, serial diagnostics | include/i2c_master.h, include/i2c_slave.h, include/simcom_gsm.h, include/serial_print.h |
-| Display / operator UI | LCD state, serial commands | include/lcd_display.h, main_master/main_master.ino, main_slave/main_slave.ino |
-| Control / orchestration | Read loop, telemetry, command dispatch, OTA | main_master/main_master.ino, include/ota.h |
-| Special use firmware | Relay/swapper logic | swapper/swapper.ino |
-
----
-
-## 10. Failure Modes and Recovery Strategy
-
-### 10.1 Meter communication issues
-
-If a PZEM meter is disconnected or returns invalid values:
-
-- `safeValue()` converts NaN to zero
-- the master or slave log prints the reading issue
-- telemetry may contain a zero or `null` value depending on formatting behavior
-- device continues operating instead of crashing
-
-### 10.2 GSM outage
-
-If the modem fails or the network is unreachable:
-
-- the device marks `gsmReady = false`
-- the firmware logs the failure
-- telemetry upload is skipped until retry interval elapses
-- command polling is also paused until the network resumes
-
-### 10.3 OTA failure
-
-If the OTA payload is incomplete or the update fails:
-
-- the firmware keeps the previous image operational until a verified successful update occurs
-- server-side command state can be queried again after retry
-- local logs capture the version mismatch and failure conditions
-
-### 10.4 Commissioning safety
-
-The `A1..A4` commissioning functions explicitly warn operators to connect only one meter at a time before modifying addresses. This is a critical safety rule because all meters share one UART bus and address collisions would corrupt readings.
-
----
-
-## 11. Design Strengths
-
-- Clear separation of concerns between meter acquisition, network service, and control logic.
-- Cooperative scheduler pattern keeps firmware predictable and easy to debug.
-- Centralized shared config prevents duplicate firmware constants and API routes.
-- Robust handling of NaN and invalid sensor data avoids unstable runtime behavior.
-- Remote command execution supports maintenance without direct physical access.
-
----
-
-## 12. Operational Notes
-
-### 12.1 Recommended deployment sequence
-
-1. Bring up the slave firmware and validate that each PZEM address is correctly identified.
-2. Commission the PZEM addresses (R, Y, B, Neutral) using the serial `A1..A4` commands.
-3. Bring up the master firmware and confirm GSM connectivity.
-4. Validate telemetry payloads on the backend before enabling a live fleet deployment.
-5. Run firmware update checks and confirm OTA fallback behavior in a controlled environment.
-
-### 12.2 Debugging tips
-
-- Use the serial `S` command to dump the full status of slave or master state.
-- Watch the LCD for phase values and GSM state.
-- Log payloads before HTTP upload to validate field data integrity.
-- Keep the energy offset mechanism in mind when reset energy counters after meter calibration.
-
----
-
-## 13. Summary
-
-The DTMS firmware architecture is a layered, distributed design built around an ESP32 master controller and a slave PZEM aggregation node. The master manages system health, GSM connectivity, cloud telemetry, OTA, and remote commands, while the slave isolates low-level multi-meter bus acquisition and exposes current meter data through I2C.
-
-This structure is scalable, maintenance-friendly, and suitable for a field deployment model in which each site has a single master node, several addressed meters, remote telemetry, and command-driven lifecycle management.
+- **The server's TLS certificate is not verified** (`AT+CSSLCFG="authmode",0,0`). The SHA-256 check catches corrupted downloads, but the SHA-256 arrives over the same connection, so it does not stop someone who can intercept the connection from sending their own image. Fixing this needs either the server's CA certificate loaded into the modem, or firmware images signed with a private key that the device checks.
+- **One API key for all devices**, compiled into the firmware and sent in the URL.
+- **Single-threaded loop.** Meter reads pause during each 3 to 5 s request, and everything pauses during an OTA (several minutes).
+- **Heap use over long uptimes is unmeasured.** The code builds strings with Arduino `String`. The heartbeat reports free memory, so watch the Devices page over a week of uptime.

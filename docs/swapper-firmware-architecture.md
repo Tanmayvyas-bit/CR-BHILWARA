@@ -1,277 +1,167 @@
-# Swapper Firmware Architecture
+# Phase Swapper Firmware Architecture
 
-## 1. Purpose
+This describes the swapper firmware in [`swapper/`](../swapper). It shares its modem, OTA, watchdog and device-ID code with the DTMS firmware; see [the DTMS doc](dtms-technical-firmware-architecture.md) for how those parts work.
 
-The swapper firmware is a specialized DTMS controller for a phase-swapping or relay-controlled site topology. It is built as a GSM-connected ESP32 node that reads four PZEM channels from a local slave device over I2C, formats power telemetry, and communicates with the cloud for heartbeat, command polling, and OTA updates.
+## 1. What the device does
 
-Unlike the master meter controller, the swapper firmware is not responsible for direct UART polling of PZEM meters. Instead, it treats the slave node as the source of truth for energy values and focuses on orchestration, display, telemetry upload, and remote control.
-
----
-
-## 2. High-Level Design
+The swapper connects one load to one of three phases (R, Y or B) through three contactors, or disconnects it. It is controlled from the website over a SIMCom A7677S cellular modem, checks every contactor's feedback, and measures the switched output with one PZEM-004T v3 meter.
 
 ```mermaid
-flowchart TD
-    A[Slave PZEM bus node] --> B[I2C bus]
-    B --> C[Swapper ESP32 controller]
-    C --> D[GSM modem]
-    C --> E[Cloud API]
-    C --> F[Local LCD + serial monitor]
-    E --> G[Commands / OTA updates]
+flowchart LR
+    S[R / Y / B supply] --> C[3 contactors]
+    C --> L[Load]
+    E[ESP32] -- relay outputs --> C
+    C -- feedback contacts --> E
+    L --- P[PZEM-004T on the output]
+    P -- Modbus, UART2 --> E
+    E -- AT commands, UART1 --> G[A7677S modem]
+    G -- HTTPS over cellular --> B[Backend API]
 ```
 
-### Core idea
+## 2. Hardware and pins
 
-- The slave captures the live PZEM readings over a single UART bus.
-- The swapper reads those values over I2C on demand.
-- The swapper aggregates and uploads the values to the backend.
-- The backend can push configuration commands or firmware updates to the device.
+All pins are set in `swapper/firmware.h`.
 
----
+| Function | ESP32 pins | Notes |
+|---|---|---|
+| Relays R / Y / B | 16 / 17 / 18 | Active LOW (LOW = relay on) |
+| Feedback R / Y / B | 36 / 39 / 34 | Active LOW (LOW = contactor closed). Input-only pins with no internal pull-ups; the board has external ones |
+| PZEM (UART2) | RX 26, TX 27 | 9600 baud. Powered from the switched output, so it stops answering when the output is off |
+| Modem (UART1) | RX 32, TX 33 | 921600 baud (falls back to 115200), 16 KB RX buffer |
+| Status LED | 2 | Solid: online. Blinking: modem offline |
+| Serial console | USB | 115200 baud |
 
-## 3. Firmware Layout
+## 3. Files
 
-```text
-ChetrikaRayz/
-├── include/
-│   ├── data_types.h
-│   ├── device_id.h
-│   ├── firmware.h
-│   ├── i2c_master.h
-│   ├── lcd_display.h
-│   ├── simcom_gsm.h
-│   └── ota.h
-├── swapper/
-│   └── swapper.ino
-├── main_slave/
-│   └── main_slave.ino
-├── docs/
-│   ├── dtms-technical-firmware-architecture.md
-│   └── swapper-firmware-architecture.md
-└── website/
-```
+| File | Contents |
+|---|---|
+| `swapper.ino` | Settings, commands, telemetry, scheduling loop, serial console |
+| `firmware.h` | Version, board type, pins, timing, server URL, API key and paths |
+| `swapper_relay.h` | Switching sequence, feedback checks and fault tracking |
+| `pzem_local.h` | Meter reading |
+| `data_types.h` | `CT_RATIO` (1 on the swapper) |
+| `simcom_gsm.h`, `ota.h`, `watchdog.h`, `device_id.h` | Shared with DTMS (identical copies, checked by `tests/check_shared.sh`) |
 
-The swapper firmware is intentionally lean and orchestration-focused. It depends on reusable device and network support modules from the shared include directory.
+## 4. Switching
 
----
+A swap (`switchToPhase`) runs this sequence:
 
-## 4. Shared Components Used
+1. Switch every relay off.
+2. Wait the switch delay (default 3 s, adjustable 0.5–30 s).
+3. Check every contactor's feedback reads open. If one still reads closed, stop: no new contactor is closed, so a stuck contactor cannot short two phases.
+4. For R, Y or B: switch that relay on, wait 100 ms, and check that exactly one relay output is on.
+5. Wait up to 1.5 s for that contactor's feedback. If it does not appear, switch everything off.
 
-### 4.1 Device identity and firmware config
+The phase is saved to NVS only after a verified switch. During the switch delay the load is unpowered.
 
-The swapper firmware uses the same shared contracts as the rest of the DTMS stack:
+`safetyCheck()` runs every loop pass and switches everything off if more than one relay output is ever on.
 
-- [include/device_id.h](../include/device_id.h): generates a stable ESP32 identifier from the device MAC.
-- [include/firmware.h](../include/firmware.h): holds build version, API server endpoint, API key, and route constants.
-- [include/data_types.h](../include/data_types.h): defines the sensor record used for power measurements.
+## 5. Faults
 
-This keeps the swapper compatible with the same backend and device-identification model as the master controller.
+A fault is recorded when a swap fails, or when the feedback disagrees with the commanded phase for more than 1 s between swaps (shorter mismatches are treated as contact bounce).
 
-### 4.2 GSM and HTTP transport
+| Fault | Meaning |
+|---|---|
+| `<P> contactor did not release` | During a swap, contactor P still read closed after its relay was released. No new contactor was closed |
+| `<P> contactor did not close` | During a swap, contactor P's feedback never appeared. All relays were switched off |
+| `<P> contactor dropped out` | Between swaps, the commanded contactor's feedback went off |
+| `<P> contactor closed but not commanded` | Between swaps, a contactor that should be open read closed |
+| `more than one relay output on` | All relays were switched off |
 
-The modem abstraction layer is reused from the shared include files. The swapper sends:
+Faults are reported as `fault: true` and `fault_reason` in telemetry (the website then shows the swapper as faulted) and by the `STATUS` serial command. They stay recorded until a `clear_fault` command (or `CLEAR` on the serial console) finds the feedback matching the commanded phase again, or a swap completes and is verified. Clearing does not switch any relay.
 
-- telemetry POSTs
-- heartbeat packets
-- command polls through HTTP GET requests
+Monitoring between swaps only reports; it does not switch relays.
 
-The `initGSM()` logic and `httpPost()` / `httpGet()` calls are the same operational pattern used in the master controller architecture.
+## 6. Start-up
 
----
+1. Switch all relays off and arm the task watchdog (120 s).
+2. Load settings from NVS: APN, switch delay, energy offset, boot counter.
+3. Restore the phase saved before the reboot, before the modem starts, so the load is back as soon as possible.
+4. Start the modem (waits up to 30 s for it to boot after power-on, then 20 s for the SIM).
+5. Fetch `GET /api/device/phase` and apply the server's switch delay, and its phase if it is R, Y or B. `NONE` is ignored, because the server also returns `NONE` when it has no record for the device.
 
-## 5. Runtime State Model
+Any reboot (OTA, restart command, watchdog) drops the load for the boot time plus the switch delay, because relay outputs turn off during a reset.
 
-The swapper keeps a set of global variables representing the latest meter readings from the slave device:
+## 7. Network
 
-- `slavePZEM1`
-- `slavePZEM2`
-- `slavePZEM3`
-- `slavePZEM4`
+One request per loop pass:
 
-These values are read over I2C and are used to generate telemetry and status displays.
+| Task | Interval |
+|---|---|
+| Telemetry (`POST /api/data`) | 10 s, plus right after a phase change |
+| Command poll (`GET /api/commands/:id`) | 10 s |
+| Heartbeat (`POST /api/heartbeat`) | 60 s |
+| Modem retry | 30 s, while the modem is down |
 
-### Energy-reset offset tracking
+A command queued on the website takes effect within about 10–25 s, plus the switch delay. Requests that the server rejects (4xx) do not restart the modem.
 
-The firmware tracks stored reset offsets for the first three phases:
+**Telemetry** sends `current_phase` (R/Y/B/NONE), `voltage`, `current`, `power`, `energy`, `frequency`, `pf`, `meter_valid`, `fault`, `fault_reason` (when faulted) and the three feedback states. The server uses `current_phase` to store the reading under the right phase and to update the swapper on the dashboard. When the meter stops answering (output off), readings are sent as 0 after 3 failed reads in a row.
 
-- `energyOffset1`
-- `energyOffset2`
-- `energyOffset3`
+**Heartbeat** sends version, phase, fault, free memory, uptime, signal strength, reset reason and boot count.
 
-This supports the same reset-energy workflow used by the main DTMS devices: after a reset command, the raw energy values are compared against their baseline to produce a clean, resettable energy counter timeline.
+## 8. Commands
 
----
+Each command is acknowledged with `POST /api/commands/:id/result`.
 
-## 6. Main Functional Flow
+| Command | Action |
+|---|---|
+| `swap_phase` | Switch to `params.phase` (R, Y, B or NONE). Reports the fault reason on failure |
+| `set_switch_delay` | Set `params.delay_ms` (500–30000), saved to NVS |
+| `clear_fault` | Clear a recorded fault if the feedback now matches. Does not switch relays |
+| `reset_energy` | Zero the reported energy (saved to NVS) and reset the server's total |
+| `restart` | Acknowledge, then reboot |
+| `ota` | Install the firmware in `params` (see below), acknowledge, reboot |
+| Others | Acknowledged as failed (unsupported) |
 
-### 6.1 Setup phase
+## 9. OTA updates
 
-During `setup()` the swapper performs the following:
+The swapper uses the DTMS OTA code: 32 KB chunks received into RAM, a framing check per chunk, re-fetch of bad chunks, SHA-256 check of the whole image, and the device-type check, so only images built as `SWAPPER` are installed.
 
-1. Initializes serial communication.
-2. Generates the unique device ID.
-3. Starts I2C bus communication.
-4. Initializes the local LCD.
-5. Starts the GSM modem and attempts connectivity.
-6. Stores readiness state in `gsmReady`.
+The swapper does **not** check for updates on its own; it only installs a build when an `ota` command arrives (by command poll or in a telemetry reply). OTA is refused while a relay fault is recorded. The relays keep their state during the download, then the board reboots.
 
-The device displays boot status on the LCD and serial output so operators can confirm whether the modem has connected successfully.
+Releasing a swapper build:
 
-### 6.2 Operational loop
+1. Raise `FW_VERSION` in `swapper/firmware.h`. Use 1.x versions: the website stores DTMS and swapper builds in one list, keyed by version, and DTMS uses 2.x.
+2. Run `tests/run.sh`.
+3. Arduino IDE: **Sketch → Export Compiled Binary**, and use the `.bin` without `bootloader`, `partitions` or `merged` in its name.
+4. Website → Firmware → Upload New on the **`rc`** channel. Never `stable`: DTMS boards install the latest `stable` build on their own.
+5. Push an `ota` command to the swapper with `{"version":"1.x.y"}`.
 
-The main loop uses millisecond-based scheduling to perform repeated tasks:
+Swapper builds from before v1.3.0 have no device-type marker and cannot be installed by v1.3.0 or later.
 
-- I2C read from the slave node
-- LCD refresh
-- telemetry upload
-- command polling
-- heartbeats
-- GSM retry logic
+## 10. Saved settings (NVS)
 
-This is a cooperative loop and avoids blocking the device on long network operations.
+| Namespace / key | Contents |
+|---|---|
+| `swapper/lastPhase` | Phase restored at boot |
+| `swapper/delay` | Switch delay |
+| `swapper/apn` | Cellular APN |
+| `swapper/eoff` | Energy offset set by `reset_energy` |
+| `swapper/boots` | Boot counter |
+| `dtms-ota/sha`, `dtms-ota/rejsha` | Last installed and last refused OTA image (shared OTA code) |
 
----
+## 11. Serial console
 
-## 7. I2C Data Acquisition Pattern
+115200 baud. Type `HELP`.
 
-The swapper’s data path is:
+| Command | Action |
+|---|---|
+| `R`, `Y`, `B`, `OFF` | Switch phase |
+| `SWAP <R\|Y\|B>` | Same as `R` / `Y` / `B` |
+| `STATUS` | Relays, feedback, fault, network, meter |
+| `CLEAR` | Clear a fault if the feedback now matches |
+| `DATA` | Meter readings |
+| `GSM` | Modem status; restarts the modem if offline |
+| `APN <apn>` | Set and save the APN, restart the modem |
+| `DELAY <ms>` | Set and save the switch delay (500–30000) |
+| `RESTART` | Reboot |
 
-```text
-Slave reading loop
-   -> PZEM data cache
-   -> I2C response to master
-   -> swapper reads channels 1..4
-   -> telemetry formatting
-```
+## 12. Tests
 
-The function `getSlavePZEM(slot, target)` is used to fetch the latest values from the local I2C slave. The firmware reads all four channels in a timed loop and stores the values in local structures:
+`tests/run.sh swapper` runs the swapper suite: simulated contactors (that can stick closed, fail to close, drop out or bounce), a simulated meter and modem, and the real `swapper.ino`. It checks swaps, every fault case, that two relays or two contactors are never on together, boot restore, meter readings with the output off, OTA (including refusing a DTMS image and refusing during a fault), that no automatic update check runs, timing, modem start-up and watchdog feed gaps.
 
-- phase 1
-- phase 2
-- phase 3
-- neutral
+## 13. Known limitations
 
-This approach keeps the swapper simple and decouples it from low-level meter protocol timing.
-
----
-
-## 8. Telemetry Architecture
-
-When the device is connected to GSM, the swapper builds a JSON payload with the last known readings from all three active phases and neutral current:
-
-- `v1`, `i1`, `p1`, `e1`, `f1`, `pf1`
-- `v2`, `i2`, `p2`, `e2`, `f2`, `pf2`
-- `v3`, `i3`, `p3`, `e3`, `f3`, `pf3`
-- `i_n`
-
-Each reading is formatted into a compact telemetry string and posted to the backend via `httpPost(API_DATA_PATH, payload, nullptr)`.
-
-The payload also includes:
-
-- `device_id`
-- `fw_version`
-
-This makes it compatible with the same backend ingestion model used by the rest of the DTMS fleet.
-
----
-
-## 9. Command and OTA Model
-
-### 9.1 Polling commands
-
-The swapper periodically calls `pollCommands()`, which performs a GET request to the command endpoint for that device.
-
-If the backend responds with a command payload, the firmware dispatches it using the same remote-control pattern as the master device:
-
-- `restart`
-- `ota`
-- `reset_energy`
-
-### 9.2 OTA behavior
-
-When it receives an OTA command, the swapper validates:
-
-- firmware URL
-- version string
-- payload size
-
-Then it calls `performOTA()` to initiate the update flow.
-
-This makes the swapper field-upgradable without a wired maintenance visit.
-
----
-
-## 10. Heartbeat Strategy
-
-The swapper sends periodic heartbeat packets to the backend with:
-
-- device ID
-- firmware version
-- network state
-- free heap
-- uptime
-
-This helps the server monitor health and confirms whether the device remains online after the last telemetry burst.
-
----
-
-## 11. LCD and Operator Interface
-
-The swapper’s local display is built around a simple status screen. It is intended to summarize the current operational state rather than provide a full system dashboard.
-
-The team can use the LCD to confirm:
-
-- device is online
-- GSM is connected
-- the system is actively polling the slave node
-- the device is ready for remote telemetry
-
-The architecture supports easy extension for phase-level display and alarm states if switch-over logic is later added.
-
----
-
-## 12. Failure Handling
-
-### 12.1 Slave communication failure
-
-If any `getSlavePZEM()` call fails, the firmware logs a message such as:
-
-- `PZEM1 Read Failed`
-- `PZEM2 Read Failed`
-- `PZEM4 (Neutral) Read Failed`
-
-This makes it clear that the telemetry is stale or partially missing.
-
-### 12.2 GSM loss
-
-If HTTP fails, the device sets `gsmReady = false` and schedules a retry after the GSM retry interval. While disconnected, it suppresses network operations and waits for a clean reconnect cycle.
-
-### 12.3 Sensor invalid values
-
-The shared `safeValue()` helper ensures that NaN or invalid readings are not propagated to the telemetry payload. This is especially important when a PZEM channel is temporarily unavailable or the slave is still initializing.
-
----
-
-## 13. Architectural Role in the DTMS System
-
-The swapper is best understood as a remote power orchestration node:
-
-- it is not the low-level meter acquisition engine
-- it is a field controller for telemetry, switching logic awareness, and cloud connectivity
-- it relies on the slave node for accurate meter values
-
-In a deployment architecture, the swapper sits at the site edge and acts as the secure communication and control point between local power data and the remote backend.
-
----
-
-## 14. Summary
-
-The swapper firmware follows the same DTMS pattern as the master controller, but with one important difference: it reads its power data from a dedicated local slave device over I2C rather than directly polling the PZEM meters on its own UART bus.
-
-This makes it ideal for a site that separates:
-
-- low-level measurement collection,
-- local control and switching logic,
-- and cloud-based command and telemetry operations.
-
-It is a clean hybrid architecture with good fault isolation, scalable gateway logic, and strong compatibility with the rest of the DTMS platform.
+- The server's TLS certificate is not verified, and one API key is shared by all devices (see the DTMS doc).
+- Faults between swaps are reported but no automatic action is taken.
+- The loop is single-threaded: feedback monitoring pauses during network requests (3–5 s) and an OTA download (minutes).

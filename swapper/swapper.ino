@@ -1,57 +1,54 @@
+// ============================================================
+// CHETRIKA RAYZ PHASE SWAPPER
+// ============================================================
+// Connects a load to one of three phases (R, Y, B) through contactors,
+// verifies each contactor's feedback, reads the output with a PZEM-004T,
+// and is controlled from the website over a SIMCom A7677S modem.
+//
+// Safety:
+//   - Break-before-make, with a configurable all-off delay
+//   - Only one relay output may ever be on
+//   - Every contactor's feedback is verified (active LOW)
+//   - A new contactor is never closed while another still reads closed
+//   - Feedback is monitored between swaps; mismatches are reported as faults
+//
+// Serial console (115200 baud), type HELP for the command list.
+//
+// All pins and timing are in firmware.h. simcom_gsm.h, ota.h, watchdog.h and
+// device_id.h are shared with the DTMS firmware (see tests/check_shared.sh).
+// ============================================================
+
 #include <Arduino.h>
 #include <Preferences.h>
 #include <PZEM004Tv30.h>
 #include <ArduinoJson.h>
-#include <Update.h>
+#include <esp_system.h>
 
 #include "firmware.h"
 #include "device_id.h"
 #include "pzem_local.h"
 #include "swapper_relay.h"
 #include "simcom_gsm.h"
+#include "ota.h"
 
-// ============================================================
-// CHETRIKA RAYZ - SIM ONLY PHASE SWAPPER
-// ============================================================
-// Network:
-//   SIMCOM / A7677S ONLY
-//
-// USB Serial:
-//   R
-//   Y
-//   B
-//   OFF
-//   SWAP R
-//   SWAP Y
-//   SWAP B
-//   STATUS
-//   APN <apn>
-//   DELAY <milliseconds>
-//   DATA
-//   GSM
-//   RESTART
-//   HELP
-//
-// Safety:
-//   - Break-before-make
-//   - Only one relay may be ON
-//   - Physical feedback is verified
-//   - Feedback is ACTIVE LOW
-//   - Any feedback failure forces all relays OFF
-//
-// ALL HARDWARE PINS ARE DEFINED ONLY IN firmware.h.
-// All headers live in this sketch folder (no shared ../include).
-// ============================================================
+// ==================== Globals ====================
 
+// Used by the shared headers
 String deviceID;
+HardwareSerial SerialGSM(1);
 String gsmAPN = DEFAULT_GSM_APN;
+bool gsmReady = false;
+unsigned long lastGSMRetry = 0;
+bool otaInProgress = false;
+String otaStatus = "";
 
+// Relays
 char activePhase = 'N';
 unsigned long switchDelayMs = DEFAULT_SWITCH_DELAY_MS;
 
+// Meter (on the switched output)
 HardwareSerial SerialPZEM_N(2);
 PZEM004Tv30 pzemN(SerialPZEM_N, PZEM_RX_PIN, PZEM_TX_PIN);
-HardwareSerial SerialGSM(1);
 
 float voltage = 0;
 float current = 0;
@@ -61,46 +58,35 @@ float frequency = 0;
 float pf = 0;
 bool meterValid = false;
 
-// Telemetry reports max(0, energy - energyOffset); the reset_energy
-// cloud command re-zeros the counter without touching the meter.
+// Telemetry reports max(0, energy - energyOffset); reset_energy re-zeros it.
 float energyOffset = 0;
 
-bool gsmReady = false;
-unsigned long lastGSMRetry = 0;
-unsigned long lastSend = 0;
+uint32_t bootCount = 0;
+
+// Timers
+unsigned long lastPZEMRead = 0;
+unsigned long lastSendAttempt = 0;
 unsigned long lastCommandPoll = 0;
 unsigned long lastHeartbeat = 0;
-unsigned long lastPZEMRead = 0;
-unsigned long lastOTACheck = 0;
-
-// Cloud link arming flag. Devices flashed with the placeholder API key
-// still connect (matching the fleet's existing behaviour); boot only prints
-// a provisioning WARNING instead of blocking. See checkProvisioning().
-bool cloudArmed = true;
-
-const unsigned long SEND_INTERVAL_MS = 0UL;
-const unsigned long COMMAND_POLL_INTERVAL_MS = 1000UL;
-const unsigned long HEARTBEAT_INTERVAL_MS = 60000UL;
-const unsigned long GSM_RETRY_INTERVAL_MS = 30000UL;
+bool telemetryNow = false;     // send telemetry on the next pass (after a change)
+int lastRejectStatus = 0;      // last 4xx from the server, shown by STATUS
 
 String serialLine;
 
-// Forward declarations: these are referenced before they are defined,
-// and not every build system runs the IDE's auto-prototype pass.
-bool performOTA(const String &url, size_t expectedSize);
 void fetchDeviceConfig();
 
-// ============================================================
-// SETTINGS
-// ============================================================
+// ==================== Settings ====================
 
 void loadSettings()
 {
   Preferences p;
-  p.begin("swapper", true);
+  p.begin("swapper", false);
 
   gsmAPN = p.getString("apn", DEFAULT_GSM_APN);
   switchDelayMs = p.getULong("delay", DEFAULT_SWITCH_DELAY_MS);
+  energyOffset = p.getFloat("eoff", 0.0f);
+  bootCount = p.getUInt("boots", 0) + 1;
+  p.putUInt("boots", bootCount);
 
   p.end();
 
@@ -124,6 +110,14 @@ void saveDelay()
   Preferences p;
   p.begin("swapper", false);
   p.putULong("delay", switchDelayMs);
+  p.end();
+}
+
+void saveEnergyOffset()
+{
+  Preferences p;
+  p.begin("swapper", false);
+  p.putFloat("eoff", energyOffset);
   p.end();
 }
 
@@ -151,63 +145,40 @@ char loadPhase()
   return (c == 'R' || c == 'Y' || c == 'B') ? c : 'N';
 }
 
-// ============================================================
-// GSM
-// ============================================================
-
-bool startSIM()
+const char *resetReasonName()
 {
-  Serial.println("[SIM] Starting A7677S...");
-  Serial.printf("[SIM] APN: %s\n", gsmAPN.c_str());
-
-  SerialGSM.end();
-  delay(100);
-
-  SerialGSM.begin(
-    GSM_BAUD,
-    SERIAL_8N1,
-    GSM_RX_PIN,
-    GSM_TX_PIN
-  );
-
-  delay(300);
-
-  gsmReady = initGSM();
-
-  if (gsmReady)
+  switch (esp_reset_reason())
   {
-    Serial.println("[SIM] GSM READY");
-    return true;
-  }
-
-  Serial.println("[SIM] GSM initialization FAILED");
-  return false;
-}
-
-void maintainSIM(unsigned long now)
-{
-  if (gsmReady)
-    return;
-
-  if (now - lastGSMRetry >= GSM_RETRY_INTERVAL_MS)
-  {
-    lastGSMRetry = now;
-    if (startSIM())
-      fetchDeviceConfig();
+    case ESP_RST_POWERON:   return "power_on";
+    case ESP_RST_EXT:       return "external";
+    case ESP_RST_SW:        return "software";
+    case ESP_RST_PANIC:     return "panic";
+    case ESP_RST_INT_WDT:   return "int_wdt";
+    case ESP_RST_TASK_WDT:  return "task_wdt";
+    case ESP_RST_WDT:       return "other_wdt";
+    case ESP_RST_DEEPSLEEP: return "deep_sleep";
+    case ESP_RST_BROWNOUT:  return "brownout";
+    default:                return "unknown";
   }
 }
 
-// ============================================================
-// LOCAL PHASE COMMAND
-// ============================================================
+// Phase as the server names it: R, Y, B or NONE.
+String phaseKey()
+{
+  return (activePhase == 'N') ? String("NONE") : String(activePhase);
+}
 
+// ==================== Phase command ====================
+
+// Accepts R, Y, B, or OFF/NONE/N/0. Returns false for anything else or if
+// the switch fails (the reason is then in faultReason()).
 bool executePhaseCommand(const String &phaseText)
 {
   String phase = phaseText;
   phase.trim();
   phase.toUpperCase();
 
-  char requested = 'N';
+  char requested;
 
   if (phase == "OFF" || phase == "NONE" || phase == "N" || phase == "0")
     requested = 'N';
@@ -226,285 +197,65 @@ bool executePhaseCommand(const String &phaseText)
   if (ok)
     savePhase(activePhase);
 
+  telemetryNow = true;   // show the new state on the dashboard right away
   return ok;
 }
 
-// ============================================================
-// SERIAL COMMANDS
-// ============================================================
+// ==================== Network bookkeeping ====================
 
-void executeLocalCommand(const String &command)
+// A 4xx means the server answered and rejected the request, so the link is
+// up and the modem must not be restarted. Anything else is a link failure.
+void handleRequestFailure(const char *what, const HttpResult &res)
 {
-  String cmd = command;
-  cmd.trim();
-
-  if (cmd.length() == 0)
-    return;
-
-  String upper = cmd;
-  upper.toUpperCase();
-
-  // ----------------------------------------------------------
-  // HELP
-  // ----------------------------------------------------------
-
-  if (upper == "HELP")
+  if (res.status >= 400 && res.status < 500)
   {
-    Serial.println();
-    Serial.println("========== SWAPPER SERIAL COMMANDS ==========");
-    Serial.println("R               -> Switch to R phase");
-    Serial.println("Y               -> Switch to Y phase");
-    Serial.println("B               -> Switch to B phase");
-    Serial.println("OFF             -> Turn all phases OFF");
-    Serial.println("SWAP R          -> Switch to R");
-    Serial.println("SWAP Y          -> Switch to Y");
-    Serial.println("SWAP B          -> Switch to B");
-    Serial.println("STATUS          -> Relay + feedback + GSM");
-    Serial.println("DATA            -> Print PZEM data");
-    Serial.println("GSM             -> Show GSM status");
-    Serial.println("APN <apn>       -> Change SIM APN");
-    Serial.println("DELAY <ms>      -> Change switching delay");
-    Serial.println("RESTART         -> Restart ESP32");
-    Serial.println("=============================================");
+    lastRejectStatus = res.status;
+    Serial.printf("[NET] %s rejected by server (HTTP %d) -- link is up\n", what, res.status);
     return;
   }
 
-  // ----------------------------------------------------------
-  // STATUS
-  // ----------------------------------------------------------
-
-  if (upper == "STATUS")
-  {
-    printRelayStatus();
-
-    Serial.println();
-    Serial.println("===== NETWORK STATUS =====");
-    Serial.println("Network Mode : SIM ONLY");
-    Serial.printf("GSM Status   : %s\n", gsmReady ? "READY" : "OFFLINE");
-    Serial.printf("APN          : %s\n", gsmAPN.c_str());
-    Serial.printf("GSM RX Pin   : %d\n", GSM_RX_PIN);
-    Serial.printf("GSM TX Pin   : %d\n", GSM_TX_PIN);
-    Serial.printf("GSM Baud     : %lu\n", (unsigned long)GSM_BAUD);
-    Serial.printf("Switch Delay : %lu ms\n", switchDelayMs);
-    Serial.println("==========================");
-
-    Serial.printf(
-      "Meter V/I/P/E: %.2f V / %.3f A / %.2f W / %.2f Wh\n",
-      voltage,
-      current,
-      power,
-      energy
-    );
-
-    return;
-  }
-
-  // ----------------------------------------------------------
-  // GSM
-  // ----------------------------------------------------------
-
-  if (upper == "GSM")
-  {
-    Serial.printf(
-      "[GSM] Status: %s | APN: %s\n",
-      gsmReady ? "READY" : "OFFLINE",
-      gsmAPN.c_str()
-    );
-
-    if (!gsmReady && cloudArmed)
-      startSIM();
-
-    return;
-  }
-
-  // ----------------------------------------------------------
-  // DATA
-  // ----------------------------------------------------------
-
-  if (upper == "DATA")
-  {
-    Serial.printf(
-      "V=%.2f V, I=%.3f A, P=%.2f W, E=%.2f Wh, F=%.2f Hz, PF=%.3f\n",
-      voltage,
-      current,
-      power,
-      energy,
-      frequency,
-      pf
-    );
-
-    return;
-  }
-
-  // ----------------------------------------------------------
-  // PHASE COMMANDS
-  // ----------------------------------------------------------
-
-  if (
-    upper == "R" ||
-    upper == "Y" ||
-    upper == "B" ||
-    upper == "OFF" ||
-    upper == "NONE"
-  )
-  {
-    bool ok = executePhaseCommand(upper);
-
-    Serial.println(
-      ok ? "[SERIAL] PHASE COMMAND OK"
-         : "[SERIAL] PHASE COMMAND FAILED"
-    );
-
-    return;
-  }
-
-  // ----------------------------------------------------------
-  // SWAP COMMAND
-  // ----------------------------------------------------------
-
-  if (upper.startsWith("SWAP "))
-  {
-    String phase = cmd.substring(5);
-    phase.trim();
-
-    bool ok = executePhaseCommand(phase);
-
-    Serial.println(
-      ok ? "[SERIAL] SWAP OK"
-         : "[SERIAL] SWAP FAILED"
-    );
-
-    return;
-  }
-
-  // ----------------------------------------------------------
-  // APN
-  // ----------------------------------------------------------
-
-  if (upper.startsWith("APN "))
-  {
-    gsmAPN = cmd.substring(4);
-    gsmAPN.trim();
-
-    if (gsmAPN.length() == 0)
-    {
-      Serial.println("[SIM] APN cannot be empty");
-      return;
-    }
-
-    // The APN is embedded unescaped into an AT+CGDCONT="...","...""
-    // command string later — reject characters that could break out of
-    // that quoted field and corrupt/inject AT commands.
-    for (size_t i = 0; i < gsmAPN.length(); i++)
-    {
-      char c = gsmAPN.charAt(i);
-      if (c == '"' || c == '\\' || c == '\r' || c == '\n' || (unsigned char)c < 0x20)
-      {
-        Serial.println("[SIM] APN contains an invalid character");
-        return;
-      }
-    }
-
-    saveAPN();
-
-    Serial.printf(
-      "[SIM] APN saved: %s\n",
-      gsmAPN.c_str()
-    );
-
-    gsmReady = false;
-    startSIM();
-
-    return;
-  }
-
-  // ----------------------------------------------------------
-  // SWITCH DELAY
-  // ----------------------------------------------------------
-
-  if (upper.startsWith("DELAY "))
-  {
-    unsigned long d =
-      strtoul(cmd.substring(6).c_str(), nullptr, 10);
-
-    if (d < 500 || d > 30000)
-    {
-      Serial.println(
-        "[DELAY] Valid range: 500 - 30000 ms"
-      );
-
-      return;
-    }
-
-    switchDelayMs = d;
-    saveDelay();
-
-    Serial.printf(
-      "[DELAY] Set to %lu ms\n",
-      switchDelayMs
-    );
-
-    return;
-  }
-
-  // ----------------------------------------------------------
-  // RESTART
-  // ----------------------------------------------------------
-
-  if (upper == "RESTART")
-  {
-    Serial.println("[SERIAL] Restarting...");
-    delay(300);
-    ESP.restart();
-    return;
-  }
-
-  Serial.println(
-    "[SERIAL] Unknown command. Type HELP."
-  );
+  Serial.printf("[NET] %s failed (transport) -- restarting modem\n", what);
+  gsmReady = false;
+  lastGSMRetry = millis();
 }
 
-void handleSerial()
+bool startSIM()
 {
-  while (Serial.available())
+  Serial.printf("[SIM] Starting A7677S (APN %s)\n", gsmAPN.c_str());
+  gsmReady = initGSM();
+  Serial.println(gsmReady ? "[SIM] GSM READY" : "[SIM] GSM initialization FAILED");
+  return gsmReady;
+}
+
+void maintainSIM(unsigned long now)
+{
+  if (gsmReady) return;
+
+  if (now - lastGSMRetry >= GSM_RETRY_INTERVAL_MS)
   {
-    char c = Serial.read();
-
-    if (c == '\r')
-      continue;
-
-    if (c == '\n')
-    {
-      executeLocalCommand(serialLine);
-      serialLine = "";
-    }
-    else
-    {
-      if (serialLine.length() < 160)
-        serialLine += c;
-    }
+    lastGSMRetry = now;
+    if (startSIM())
+      fetchDeviceConfig();
   }
 }
 
-// ============================================================
-// BOOT CONFIG FETCH
-// ============================================================
-// Server-side source of truth for the switching delay and the phase
-// the device should be on right after boot / GSM recovery.
+// ==================== Boot config fetch ====================
+// The server's view of the switching delay and the phase this device should
+// be on, fetched at boot and after the modem recovers.
 
 void fetchDeviceConfig()
 {
-  if (!gsmReady)
-    return;
+  if (!gsmReady) return;
 
-  String endpoint =
-    String("/api/device/phase?device_id=") + deviceID +
-    "&api_key=" DEVICE_API_KEY;
+  String endpoint = String(API_DEVICE_PHASE_PATH) + "?device_id=" + deviceID
+                  + "&api_key=" DEVICE_API_KEY;
 
   String response;
-  if (!httpGet(endpoint, &response))
+  HttpResult res = httpGet(endpoint, &response);
+  if (!res.ok || !res.bodyRead)
   {
     Serial.println("[CONFIG] Fetch failed");
+    if (!res.ok) handleRequestFailure("Config fetch", res);
     return;
   }
 
@@ -516,759 +267,593 @@ void fetchDeviceConfig()
   }
 
   uint32_t delayVal = doc["switch_delay"] | 0;
-  if (delayVal >= 500 && delayVal <= 30000)
+  if (delayVal >= 500 && delayVal <= 30000 && delayVal != switchDelayMs)
   {
     switchDelayMs = delayVal;
+    saveDelay();
     Serial.printf("[CONFIG] Switch delay: %u ms\n", (unsigned)switchDelayMs);
   }
 
+  // Only R/Y/B are applied. "NONE" is also what the server returns when it
+  // has no record for this device, so it is not treated as "switch off".
   const char *phase = doc["phase"];
   if (phase && strlen(phase) == 1 &&
-      (phase[0] == 'R' || phase[0] == 'Y' || phase[0] == 'B'))
+      (phase[0] == 'R' || phase[0] == 'Y' || phase[0] == 'B') &&
+      phase[0] != activePhase)
   {
-    Serial.print("[CONFIG] Restoring phase ");
-    Serial.println(phase);
+    Serial.printf("[CONFIG] Server phase is %s, switching\n", phase);
     executePhaseCommand(phase);
   }
 }
 
-// ============================================================
-// CLOUD COMMAND RESULT
-// ============================================================
+// ==================== Commands ====================
 
-void sendCommandResult(
-  const String &commandId,
-  bool ok,
-  const String &result
-)
+void sendCommandResult(const String &commandId, bool ok, const String &result)
 {
-  if (!gsmReady || commandId.length() == 0)
-    return;
+  if (!gsmReady || commandId.length() == 0) return;
 
   JsonDocument doc;
-
   doc["status"] = ok ? "executed" : "failed";
   doc["result"] = result;
 
   String payload;
   serializeJson(doc, payload);
 
-  String path =
-    "/api/commands/" +
-    commandId +
-    "/result?api_key=" +
-    String(DEVICE_API_KEY);
-
-  httpPost(path, payload, nullptr);
+  String path = String(API_COMMANDS_PATH) + "/" + commandId + "/result?api_key=" DEVICE_API_KEY;
+  if (!httpPost(path, payload, nullptr).ok)
+    Serial.println("[CMD] Could not report result for command " + commandId);
 }
 
-// ============================================================
-// CLOUD COMMAND PROCESSOR
-// ============================================================
-
-void processCloudCommand(
-  const String &commandId,
-  const String &cmdType,
-  JsonVariant params
-)
+void rebootNow(const char *why)
 {
-  if (cmdType == "restart")
+  Serial.printf("[SYS] Rebooting: %s\n", why);
+  delay(OTA_REBOOT_DELAY_MS);
+  ESP.restart();
+}
+
+// Zeros the reported energy on the device and the server. Returns true if
+// the server-side counter was reset too.
+bool resetEnergyCounters()
+{
+  energyOffset = energy;
+  saveEnergyOffset();
+
+  // The server keeps its own energy total from power readings and ignores
+  // the energy value the device sends, so it has to be reset as well.
+  JsonDocument doc;
+  doc["device_id"] = deviceID;
+  String body;
+  serializeJson(doc, body);
+
+  return httpPost(API_RESET_ENERGY_PATH, body, nullptr).ok;
+}
+
+// Runs an OTA from a command or a telemetry reply. Refuses while a relay
+// fault is active: reflashing the controller of a misbehaving contactor is
+// the wrong moment. The relays keep their state during the download, then
+// the board reboots, which drops the load until the phase is restored.
+bool runOta(const String &url, const String &version, size_t size, const String &sha256, String &why)
+{
+  if (!safetyCheck() || faultActive())
   {
-    sendCommandResult(
-      commandId,
-      true,
-      "Restarting"
-    );
-
-    delay(500);
-    ESP.restart();
-
-    return;
+    why = "relay fault active: " + faultReason();
+    reportFirmwareStatus("failed", why);
+    return false;
   }
 
+  Serial.printf("[OTA] v%s (%u bytes)\n", version.c_str(), (unsigned)size);
+  if (performOTA(url, version, size, sha256)) return true;
+
+  why = otaStatus.length() ? otaStatus : String("ota failed");
+  return false;
+}
+
+void processCloudCommand(const String &commandId, const String &cmdType, JsonVariant params)
+{
   if (cmdType == "swap_phase")
   {
-    String phase =
-      params["phase"] | "NONE";
-
-    phase.toUpperCase();
-
-    bool ok =
-      executePhaseCommand(phase);
-
-    sendCommandResult(
-      commandId,
-      ok,
-      ok
-        ? "Phase switched successfully"
-        : "Phase switch failed"
-    );
-
+    String phase = params["phase"] | "NONE";
+    bool ok = executePhaseCommand(phase);
+    String result = ok ? "Switched to " + phaseKey()
+                       : (faultActive() ? "Switch failed: " + faultReason()
+                                        : String("Switch failed: invalid phase ") + phase);
+    sendCommandResult(commandId, ok, result);
     return;
   }
 
   if (cmdType == "set_switch_delay")
   {
-    unsigned long d =
-      params["delay_ms"] |
-      (unsigned long)DEFAULT_SWITCH_DELAY_MS;
-
+    unsigned long d = params["delay_ms"] | 0UL;
     if (d < 500 || d > 30000)
     {
-      sendCommandResult(
-        commandId,
-        false,
-        "delay_ms must be 500..30000"
-      );
-
+      sendCommandResult(commandId, false, "delay_ms must be 500..30000");
       return;
     }
-
     switchDelayMs = d;
     saveDelay();
-
-    sendCommandResult(
-      commandId,
-      true,
-      "Switch delay updated"
-    );
-
+    sendCommandResult(commandId, true, "Switch delay " + String(d) + " ms");
     return;
   }
 
   if (cmdType == "clear_fault")
   {
-    allRelaysOff();
-
-    bool ok = safetyCheck();
-
-    sendCommandResult(
-      commandId,
-      ok,
-      ok
-        ? "Fault cleared"
-        : "Relay fault remains"
-    );
-
+    if (!faultActive())
+    {
+      sendCommandResult(commandId, true, "No fault");
+    }
+    else
+    {
+      String reason = faultReason();
+      bool ok = clearFault();
+      sendCommandResult(commandId, ok, ok ? "Fault cleared (" + reason + ")"
+                                          : "Fault remains: " + reason);
+    }
+    telemetryNow = true;
     return;
   }
 
   if (cmdType == "reset_energy")
   {
-    energyOffset = energy;
+    bool serverReset = resetEnergyCounters();
+    sendCommandResult(commandId, serverReset, serverReset ? "Energy reset (device + server)"
+                                                          : "Device reset, server reset failed");
+    return;
+  }
 
-    sendCommandResult(
-      commandId,
-      true,
-      "Energy counter reset"
-    );
-
+  if (cmdType == "restart")
+  {
+    sendCommandResult(commandId, true, "Restarting");
+    rebootNow("restart command");
     return;
   }
 
   if (cmdType == "ota")
   {
-    String fwUrl = params["firmware_url"] | "";
+    String url     = params["firmware_url"] | "";
     String version = params["version"] | "";
-    size_t fwSize = (size_t)((unsigned long)(params["size"] | 0UL));
+    String sha256  = params["sha256"] | "";
+    size_t size    = (size_t)(params["size"] | 0UL);
 
-    if (fwUrl.length() == 0 || version.length() == 0 || fwSize == 0)
+    if (url.length() == 0 || version.length() == 0 || size == 0)
     {
-      sendCommandResult(
-        commandId,
-        false,
-        "OTA params incomplete - push a firmware version first"
-      );
-
+      sendCommandResult(commandId, false, "OTA params incomplete -- is that version uploaded?");
       return;
     }
 
-    // Do not start flashing while a relay fault is active — a mid-swap or
-    // interlock-violation condition is not the moment to also be reflashing
-    // the MCU driving that hardware.
-    if (!safetyCheck())
+    String why;
+    if (runOta(url, version, size, sha256, why))
     {
-      sendCommandResult(
-        commandId,
-        false,
-        "Relay safety check failed before OTA"
-      );
-
-      reportFirmwareStatus("failed", "relay safety check failed before OTA");
-
-      return;
+      sendCommandResult(commandId, true, "Flashed v" + version);
+      rebootNow("OTA complete");
     }
-
-    Serial.printf(
-      "[CMD] OTA: %s v%s (%u bytes)\n",
-      fwUrl.c_str(),
-      version.c_str(),
-      (unsigned)fwSize
-    );
-
-    // Ack now — flash + reboot below ends this session anyway.
-    sendCommandResult(commandId, true, "OTA update starting");
-
-    bool ok = performOTA(fwUrl, fwSize);
-
-    reportFirmwareStatus(ok ? "success" : "failed", version);
-
-    if (ok)
+    else
     {
-      Serial.println("[OTA] Restarting into new firmware...");
-      delay(500);
-      ESP.restart();
+      sendCommandResult(commandId, false, why);
     }
-
     return;
   }
 
-  sendCommandResult(
-    commandId,
-    false,
-    "Unsupported command"
-  );
+  // reset/sync commands meant for DTMS boards
+  sendCommandResult(commandId, false, "Unsupported on swapper: " + cmdType);
 }
 
-// ============================================================
-// CLOUD POLLING
-// ============================================================
+// POST /api/data hands over any pending `ota` command in its reply, as a flat
+// {firmware_url, version, size, sha256} object. Telemetry runs as often as
+// the command poll, so OTA commands often arrive this way.
+void handleTelemetryReply(const String &response)
+{
+  JsonDocument doc;
+  if (deserializeJson(doc, response)) return;
+
+  String url = doc["firmware_url"] | "";
+  if (url.length() == 0) return;
+
+  String version = doc["version"] | "";
+  String sha256  = doc["sha256"] | "";
+  size_t size    = (size_t)(doc["size"] | 0UL);
+  if (version.length() == 0 || size == 0) return;
+
+  Serial.println("[OTA] Update offered in telemetry reply: v" + version);
+  String why;
+  if (runOta(url, version, size, sha256, why))
+    rebootNow("OTA complete");
+  else
+    Serial.println("[OTA] Not installed: " + why);
+}
 
 void pollCloudCommands()
 {
-  if (!gsmReady)
-    return;
+  if (!gsmReady) return;
 
-  String path =
-    String(API_COMMANDS_PATH) +
-    "/" +
-    deviceID +
-    "?device_id=" +
-    deviceID +
-    "&api_key=" +
-    String(DEVICE_API_KEY);
+  String path = String(API_COMMANDS_PATH) + "/" + deviceID
+              + "?device_id=" + deviceID + "&api_key=" DEVICE_API_KEY;
 
   String body;
-
-  if (!httpGet(path, &body))
+  HttpResult res = httpGet(path, &body);
+  if (!res.ok)
+  {
+    handleRequestFailure("Command poll", res);
     return;
+  }
+  lastRejectStatus = 0;
 
-  if (body.length() == 0)
+  if (!res.bodyRead)
+  {
+    // The server marks a command delivered before replying, so a lost
+    // reply means a lost command.
+    Serial.println("[CMD] Poll reply unreadable -- a queued command may have been lost");
     return;
+  }
 
   JsonDocument doc;
-
-  DeserializationError err =
-    deserializeJson(doc, body);
-
-  if (err)
+  if (deserializeJson(doc, body))
+  {
+    printEscaped("[CMD] Unparseable poll reply:", body);
     return;
+  }
+  if (doc["command"].isNull()) return;
 
-  if (doc["command"].isNull())
-    return;
+  String commandId   = doc["command"]["id"] | "";
+  String commandType = doc["command"]["type"] | "";
+  if (commandType.length() == 0) return;
 
-  String commandId =
-    doc["command"]["id"] | "";
-
-  String commandType =
-    doc["command"]["type"] | "";
-
-  if (commandType.length() == 0)
-    return;
-
-  Serial.printf(
-    "[CLOUD] Command: %s (%s)\n",
-    commandType.c_str(),
-    commandId.c_str()
-  );
-
-  processCloudCommand(
-    commandId,
-    commandType,
-    doc["command"]["params"]
-  );
+  Serial.printf("[CMD] %s (%s)\n", commandType.c_str(), commandId.c_str());
+  processCloudCommand(commandId, commandType, doc["command"]["params"]);
 }
 
-// ============================================================
-// DATA PAYLOAD
-// ============================================================
+// ==================== Telemetry ====================
 
-// The cloud API keys off "current_phase" (values R/Y/B/NONE): it routes the
-// single-phase meter fields into the right phase slot and syncs
-// Device/PhaseSwapper state from it. "active_phase" is kept for local
-// debugging only.
-String phaseKey()
+// The server uses "current_phase" (R/Y/B/NONE) to file the single-phase
+// meter readings under the right phase and to update the swapper's state on
+// the dashboard. "fault": true shows the swapper as faulted.
+void sendTelemetry()
 {
-  return (activePhase == 'N') ? String("NONE") : String(activePhase);
-}
+  if (!gsmReady) return;
 
-String buildDataPayload()
-{
   JsonDocument doc;
-
-  String phaseStr = phaseKey();
-
-  doc["device_id"] = deviceID;
-  doc["fw_version"] = FW_VERSION;
-  doc["mode"] = "SIM";
-  doc["active_phase"] = phaseStr;
-  doc["current_phase"] = phaseStr;
-
-  doc["voltage"] = voltage;
-  doc["current"] = current;
-  doc["power"] = power;
-  doc["energy"] = max(0.0f, energy - energyOffset);
-  doc["frequency"] = frequency;
-  doc["pf"] = pf;
-  doc["meter_valid"] = meterValid;
-  doc["fault"] = !safetyCheck();
-
-  doc["fb_r"] =
-    digitalRead(FB_R) == FEEDBACK_ON;
-
-  doc["fb_y"] =
-    digitalRead(FB_Y) == FEEDBACK_ON;
-
-  doc["fb_b"] =
-    digitalRead(FB_B) == FEEDBACK_ON;
+  doc["device_id"]     = deviceID;
+  doc["fw_version"]    = FW_VERSION;
+  doc["current_phase"] = phaseKey();
+  doc["voltage"]       = voltage;
+  doc["current"]       = current;
+  doc["power"]         = power;
+  doc["energy"]        = max(0.0f, energy - energyOffset);
+  doc["frequency"]     = frequency;
+  doc["pf"]            = pf;
+  doc["meter_valid"]   = meterValid;
+  doc["fault"]         = faultActive();
+  if (faultActive()) doc["fault_reason"] = faultReason();
+  doc["fb_r"]          = feedbackR_ON();
+  doc["fb_y"]          = feedbackY_ON();
+  doc["fb_b"]          = feedbackB_ON();
 
   String payload;
-
   serializeJson(doc, payload);
 
-  return payload;
-}
-
-// ============================================================
-// SEND DATA THROUGH SIM
-// ============================================================
-
-void sendData()
-{
-  if (!gsmReady)
-    return;
-
-  String payload =
-    buildDataPayload();
-
-  bool ok =
-    httpPost(
-      API_DATA_PATH,
-      payload,
-      nullptr
-    );
-
-  Serial.println(
-    ok
-      ? "[DATA] SIM SEND OK"
-      : "[DATA] SIM SEND FAILED"
-  );
-
-  if (!ok)
+  String response;
+  HttpResult res = httpPost(API_DATA_PATH, payload, &response);
+  if (!res.ok)
   {
-    gsmReady = false;
-    lastGSMRetry = millis();
+    handleRequestFailure("Telemetry", res);
+    return;
   }
-}
+  lastRejectStatus = 0;
+  Serial.printf("[DATA] Sent (phase %s%s)\n", phaseKey().c_str(), faultActive() ? ", FAULT" : "");
 
-// ============================================================
-// HEARTBEAT THROUGH SIM
-// ============================================================
+  if (res.bodyRead) handleTelemetryReply(response);
+}
 
 void sendHeartbeat()
 {
-  if (!gsmReady)
-    return;
+  if (!gsmReady) return;
 
   JsonDocument doc;
-
-  doc["device_id"] = deviceID;
-  doc["fw_version"] = FW_VERSION;
-  doc["mode"] = "SIM";
-  doc["phase"] = phaseKey();
-  doc["active_phase"] = String(activePhase);
-  doc["fault"] = !safetyCheck();
-  doc["free_heap"] = ESP.getFreeHeap();
-  doc["uptime"] = millis() / 1000;
-
-  doc["fb_r"] =
-    digitalRead(FB_R) == FEEDBACK_ON;
-
-  doc["fb_y"] =
-    digitalRead(FB_Y) == FEEDBACK_ON;
-
-  doc["fb_b"] =
-    digitalRead(FB_B) == FEEDBACK_ON;
+  doc["device_id"]      = deviceID;
+  doc["fw_version"]     = FW_VERSION;
+  doc["phase"]          = phaseKey();
+  doc["fault"]          = faultActive();
+  doc["free_heap"]      = ESP.getFreeHeap();
+  doc["uptime"]         = millis() / 1000;
+  doc["rssi"]           = gsmSignalDbm();
+  doc["restart_reason"] = resetReasonName();
+  doc["boot_count"]     = bootCount;
 
   String payload;
-
   serializeJson(doc, payload);
 
-  String path =
-    "/api/heartbeat?api_key=" +
-    String(DEVICE_API_KEY);
-
-  bool ok =
-    httpPost(
-      path,
-      payload,
-      nullptr
-    );
-
-  Serial.println(
-    ok
-      ? "[HEARTBEAT] SIM OK"
-      : "[HEARTBEAT] SIM FAILED"
-  );
-
-  if (!ok)
-  {
-    gsmReady = false;
-    lastGSMRetry = millis();
-  }
+  HttpResult res = httpPost(API_HEARTBEAT_PATH, payload, nullptr);
+  if (!res.ok) handleRequestFailure("Heartbeat", res);
 }
 
-// ============================================================
-// OTA UPDATE
-// ============================================================
-// checkOTAUpdate() and gsmDownloadStream() (simcom_gsm.h) already existed
-// in this codebase but nothing ever called them — a device could never
-// actually receive a firmware update over the air. This wires them up to
-// the ESP32 OTA flash partition via the core Update library.
+// ==================== Serial console ====================
 
-bool performOTA(const String &url, size_t expectedSize)
+void printHelp()
 {
-  if (expectedSize == 0)
+  Serial.println();
+  Serial.println("========== SWAPPER SERIAL COMMANDS ==========");
+  Serial.println("R / Y / B       -> Switch to that phase");
+  Serial.println("OFF             -> Turn all phases OFF");
+  Serial.println("SWAP <R|Y|B>    -> Same as R / Y / B");
+  Serial.println("STATUS          -> Relays, feedback, fault, network, meter");
+  Serial.println("CLEAR           -> Clear a fault (if feedback now matches)");
+  Serial.println("DATA            -> Meter readings");
+  Serial.println("GSM             -> Show GSM status, restart modem if offline");
+  Serial.println("APN <apn>       -> Change SIM APN");
+  Serial.println("DELAY <ms>      -> Change switching delay (500-30000)");
+  Serial.println("RESTART         -> Restart ESP32");
+  Serial.println("=============================================");
+}
+
+void printStatus()
+{
+  printRelayStatus();
+
+  Serial.println();
+  Serial.println("===== DEVICE STATUS =====");
+  Serial.println("Device ID    : " + deviceID);
+  Serial.println("Firmware     : " FW_VERSION " (" FW_DEVICE_TYPE ")");
+  Serial.printf("GSM          : %s", gsmReady ? "READY" : "OFFLINE");
+  if (gsmReady) Serial.printf(" (%d dBm)", gsmSignalDbm());
+  Serial.println();
+  Serial.printf("APN          : %s\n", gsmAPN.c_str());
+  if (lastRejectStatus)
+    Serial.printf("API error    : last request rejected with HTTP %d\n", lastRejectStatus);
+  Serial.printf("Switch delay : %lu ms\n", switchDelayMs);
+  Serial.printf("Boot         : #%lu (%s)\n", (unsigned long)bootCount, resetReasonName());
+  Serial.printf("Meter        : %s, %.1f V, %.3f A, %.1f W, %.3f kWh\n",
+                meterValid ? "OK" : "NO RESPONSE", voltage, current, power,
+                max(0.0f, energy - energyOffset));
+  Serial.println("=========================");
+}
+
+void executeLocalCommand(const String &command)
+{
+  String cmd = command;
+  cmd.trim();
+  if (cmd.length() == 0) return;
+
+  String upper = cmd;
+  upper.toUpperCase();
+
+  if (upper == "HELP")   { printHelp(); return; }
+  if (upper == "STATUS") { printStatus(); return; }
+
+  if (upper == "DATA")
   {
-    Serial.println("[OTA] Refusing update with unknown/zero size");
-    return false;
+    Serial.printf("V=%.2f V, I=%.3f A, P=%.2f W, E=%.3f kWh, F=%.2f Hz, PF=%.3f (%s)\n",
+                  voltage, current, power, max(0.0f, energy - energyOffset), frequency, pf,
+                  meterValid ? "valid" : "meter not answering");
+    return;
   }
 
-  if (!Update.begin(expectedSize))
+  if (upper == "GSM")
   {
-    Serial.printf("[OTA] Update.begin failed: %s\n", Update.errorString());
-    return false;
+    Serial.printf("[GSM] %s, APN %s\n", gsmReady ? "READY" : "OFFLINE", gsmAPN.c_str());
+    if (!gsmReady) startSIM();
+    return;
   }
 
-  Serial.printf("[OTA] Downloading %u bytes...\n", (unsigned)expectedSize);
+  if (upper == "CLEAR")
+  {
+    if (!faultActive()) Serial.println("[FAULT] No fault");
+    else if (clearFault()) Serial.println("[FAULT] Cleared");
+    else Serial.println("[FAULT] Still present: " + faultReason());
+    return;
+  }
 
-  bool writeFailed = false;
+  if (upper == "R" || upper == "Y" || upper == "B" || upper == "OFF" || upper == "NONE")
+  {
+    Serial.println(executePhaseCommand(upper) ? "[SERIAL] PHASE COMMAND OK" : "[SERIAL] PHASE COMMAND FAILED");
+    return;
+  }
 
-  bool streamOk = gsmDownloadStream(
-    url,
-    [&writeFailed](uint8_t *data, size_t len, size_t totalWritten, size_t totalSize) -> bool
+  if (upper.startsWith("SWAP "))
+  {
+    Serial.println(executePhaseCommand(cmd.substring(5)) ? "[SERIAL] SWAP OK" : "[SERIAL] SWAP FAILED");
+    return;
+  }
+
+  if (upper.startsWith("APN "))
+  {
+    String apn = cmd.substring(4);
+    apn.trim();
+    if (apn.length() == 0)
     {
-      size_t written = Update.write(data, len);
-      if (written != len)
-      {
-        Serial.printf(
-          "[OTA] Flash write failed at %u/%u bytes\n",
-          (unsigned)totalWritten,
-          (unsigned)totalSize
-        );
-        writeFailed = true;
-        return false; // abort the download
-      }
-
-      // A multi-hundred-KB OTA download can take a while even at 921600
-      // baud; keep local serial control and the relay safety check alive
-      // during that time instead of only responding once it's done.
-      handleSerial();
-      safetyCheck();
-
-      return true;
+      Serial.println("[SIM] APN cannot be empty");
+      return;
     }
-  );
-
-  if (!streamOk || writeFailed)
-  {
-    Update.abort();
-    Serial.println("[OTA] Download/flash failed, update aborted");
-    return false;
-  }
-
-  if (!Update.end(true))
-  {
-    Serial.printf("[OTA] Update.end failed: %s\n", Update.errorString());
-    return false;
-  }
-
-  Serial.println("[OTA] Flash complete.");
-  return true;
-}
-
-void checkAndPerformOTA()
-{
-  if (!gsmReady)
-    return;
-
-  String url, version;
-  size_t size = 0;
-
-  if (!checkOTAUpdate(url, version, size))
-    return; // no update available, or the check itself failed
-
-  if (version.length() == 0 || version == FW_VERSION)
-  {
-    Serial.println("[OTA] Reported version matches running version, skipping");
+    // The APN goes inside a quoted AT command; refuse anything that could
+    // break out of the quotes.
+    for (size_t i = 0; i < apn.length(); i++)
+    {
+      char c = apn.charAt(i);
+      if (c == '"' || c == '\\' || (unsigned char)c < 0x20)
+      {
+        Serial.println("[SIM] APN contains an invalid character");
+        return;
+      }
+    }
+    gsmAPN = apn;
+    saveAPN();
+    Serial.printf("[SIM] APN saved: %s\n", gsmAPN.c_str());
+    gsmReady = false;
+    startSIM();
     return;
   }
 
-  if (size == 0)
+  if (upper.startsWith("DELAY "))
   {
-    Serial.println("[OTA] No usable size in firmware-check response, skipping");
-    reportFirmwareStatus("failed", "missing size in firmware check response");
+    unsigned long d = strtoul(cmd.substring(6).c_str(), nullptr, 10);
+    if (d < 500 || d > 30000)
+    {
+      Serial.println("[DELAY] Valid range: 500 - 30000 ms");
+      return;
+    }
+    switchDelayMs = d;
+    saveDelay();
+    Serial.printf("[DELAY] Set to %lu ms\n", switchDelayMs);
     return;
   }
 
-  Serial.printf(
-    "[OTA] Update available: %s -> %s (%u bytes)\n",
-    FW_VERSION,
-    version.c_str(),
-    (unsigned)size
-  );
-
-  reportFirmwareStatus("downloading", version);
-
-  // Do not start flashing while a relay fault is active — a mid-swap or
-  // interlock-violation condition is not the moment to also be reflashing
-  // the MCU driving that hardware.
-  if (!safetyCheck())
+  if (upper == "RESTART")
   {
-    Serial.println("[OTA] Aborting: relay safety check failed");
-    reportFirmwareStatus("failed", "relay safety check failed before OTA");
-    return;
-  }
-
-  bool ok = performOTA(url, size);
-
-  reportFirmwareStatus(ok ? "success" : "failed", version);
-
-  if (ok)
-  {
-    Serial.println("[OTA] Restarting into new firmware...");
-    delay(500);
+    Serial.println("[SERIAL] Restarting...");
+    delay(300);
     ESP.restart();
+    return;
   }
+
+  Serial.println("[SERIAL] Unknown command. Type HELP.");
 }
 
-// ============================================================
-// PROVISIONING CHECK
-// ============================================================
-// WARNING ONLY: a device still running the placeholder API key connects
-// to the cloud like any other unit. All such devices share one credential,
-// so replace DEVICE_API_KEY with a unique key per unit before field
-// deployment.
-
-void checkProvisioning()
+void handleSerial()
 {
-  if (String(DEVICE_API_KEY) == "cms-device-key-default")
+  while (Serial.available())
   {
-    Serial.println();
-    Serial.println("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!");
-    Serial.println("[PROVISIONING] WARNING: DEVICE_API_KEY is the DEFAULT key.");
-    Serial.println("[PROVISIONING] Cloud will connect, but this key is shared");
-    Serial.println("[PROVISIONING] by every un-provisioned unit. Rebuild with");
-    Serial.println("[PROVISIONING] -DDEVICE_API_KEY=\"<unique-key>\" before");
-    Serial.println("[PROVISIONING] field deployment.");
-    Serial.println("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!");
+    char c = Serial.read();
+    if (c == '\r') continue;
+    if (c == '\n')
+    {
+      executeLocalCommand(serialLine);
+      serialLine = "";
+    }
+    else if (serialLine.length() < 160)
+    {
+      serialLine += c;
+    }
   }
 }
 
-// ============================================================
-// SETUP
-// ============================================================
+// ==================== Setup ====================
 
 void setup()
 {
+  // Relays off before anything else.
+  initRelays();
+
   Serial.begin(SERIAL_BAUD);
-  delay(500);
-
-  loadSettings();
-
-  deviceID = getDeviceID();
-
-  Serial.println();
-  Serial.println("==============================================");
-  Serial.println("       CHETRIKA RAYZ - PHASE SWAPPER");
-  Serial.println("                SIM ONLY");
-  Serial.println("==============================================");
-
-  Serial.printf(
-    "Device ID : %s\n",
-    deviceID.c_str()
-  );
-
-  Serial.printf(
-    "Firmware  : %s\n",
-    FW_VERSION
-  );
-
-  Serial.println();
-  Serial.println("PIN CONFIGURATION FROM firmware.h");
-
-  Serial.printf(
-    "Relay R   : GPIO %d\n",
-    RELAY_R_PIN
-  );
-
-  Serial.printf(
-    "Relay Y   : GPIO %d\n",
-    RELAY_Y_PIN
-  );
-
-  Serial.printf(
-    "Relay B   : GPIO %d\n",
-    RELAY_B_PIN
-  );
-
-  Serial.printf(
-    "FB R      : GPIO %d (LOW=ON)\n",
-    FB_R
-  );
-
-  Serial.printf(
-    "FB Y      : GPIO %d (LOW=ON)\n",
-    FB_Y
-  );
-
-  Serial.printf(
-    "FB B      : GPIO %d (LOW=ON)\n",
-    FB_B
-  );
-
-  Serial.printf(
-    "PZEM RX   : GPIO %d\n",
-    PZEM_RX_PIN
-  );
-
-  Serial.printf(
-    "PZEM TX   : GPIO %d\n",
-    PZEM_TX_PIN
-  );
-
-  Serial.printf(
-    "GSM RX    : GPIO %d\n",
-    GSM_RX_PIN
-  );
-
-  Serial.printf(
-    "GSM TX    : GPIO %d\n",
-    GSM_TX_PIN
-  );
-
-  Serial.printf(
-    "GSM Baud  : %lu\n",
-    (unsigned long)GSM_BAUD
-  );
-
-  Serial.printf(
-    "LED       : GPIO %d\n",
-    LED_PIN
-  );
-
-  Serial.println("Network   : SIMCOM / A7677S ONLY");
-  Serial.println("==============================================");
+  watchdogBegin();
 
   pinMode(LED_PIN, OUTPUT);
   digitalWrite(LED_PIN, LOW);
 
-  // Hardware initialization.
-  initRelays();
-  allRelaysOff();
+  loadSettings();
+  deviceID = getDeviceID();
+  setupOTA();
+
+  Serial.println();
+  Serial.println("==============================================");
+  Serial.println("        CHETRIKA RAYZ - PHASE SWAPPER");
+  Serial.println("==============================================");
+  Serial.printf("Device ID : %s\n", deviceID.c_str());
+  Serial.printf("Firmware  : %s\n", FW_VERSION);
+  Serial.printf("Boot      : #%lu (%s)\n", (unsigned long)bootCount, resetReasonName());
+  Serial.printf("Relays    : R %d, Y %d, B %d\n", RELAY_R_PIN, RELAY_Y_PIN, RELAY_B_PIN);
+  Serial.printf("Feedback  : R %d, Y %d, B %d (LOW = closed)\n", FB_R, FB_Y, FB_B);
+  Serial.printf("PZEM      : RX %d, TX %d\n", PZEM_RX_PIN, PZEM_TX_PIN);
+  Serial.printf("Modem     : RX %d, TX %d\n", GSM_RX, GSM_TX);
+  Serial.printf("Delay     : %lu ms\n", switchDelayMs);
+  Serial.println("==============================================");
+
+  if (String(DEVICE_API_KEY) == "cms-device-key-default")
+    Serial.println("[WARN] DEVICE_API_KEY is the shared default key. Set a real one before field use.");
 
   initLocalPZEM();
-  readMeter(pzemN, voltage, current, power, energy, frequency, pf);
-  lastPZEMRead = millis();
 
-  // Restore whatever phase was commanded before the last reboot. The
-  // switch itself verifies physical feedback; a stuck contactor fails
-  // safely and leaves everything OFF instead of restoring.
+  // Restore the phase from before the reboot, before the modem starts (which
+  // can take a minute), so the load is back as soon as possible.
   char restoredPhase = loadPhase();
   if (restoredPhase != 'N')
   {
-    Serial.print("[NVS] Restoring last phase ");
-    Serial.println(restoredPhase);
+    Serial.printf("[NVS] Restoring last phase %c\n", restoredPhase);
     switchToPhase(restoredPhase);
   }
 
-  checkProvisioning();
+  readMeter(pzemN, voltage, current, power, energy, frequency, pf);
+  lastPZEMRead = millis();
 
-  // SIM ONLY — bring up the modem/cloud link (default-key devices get a
-  // warning above but still connect).
-  if (cloudArmed)
-  {
-    startSIM();
+  if (startSIM())
+    fetchDeviceConfig();
 
-    if (gsmReady)
-      fetchDeviceConfig();
-  }
+  unsigned long now = millis();
+  lastGSMRetry = now;
+  lastCommandPoll = now;
+  lastHeartbeat = now;
+  telemetryNow = true;
 
-  Serial.println();
-  Serial.println("SIM ONLY MODE READY.");
-  Serial.println("Type HELP for serial commands.");
+  Serial.println("Ready. Type HELP for serial commands.");
 }
 
-// ============================================================
-// MAIN LOOP
-// ============================================================
+// ==================== Loop ====================
 
 void loop()
 {
+  watchdogFeed();
+
   unsigned long now = millis();
 
-  // Serial control is always available.
   handleSerial();
 
-  // Maintain SIM connection.
-  if (cloudArmed)
-    maintainSIM(now);
-
-  // Read PZEM. Throttled: each read is 6 sequential Modbus transactions
-  // over a 9600 baud UART and previously ran unthrottled on every ~10ms
-  // loop() pass, needlessly hammering the meter and dominating loop timing.
   if (now - lastPZEMRead >= PZEM_READ_INTERVAL_MS)
   {
     lastPZEMRead = now;
     readMeter(pzemN, voltage, current, power, energy, frequency, pf);
   }
 
-  // Continuous safety check.
   safetyCheck();
+  monitorFeedback();
 
-  if (cloudArmed)
-  {
-    // Send telemetry.
-    if (now - lastSend >= SEND_INTERVAL_MS)
-    {
-      lastSend = now;
-      sendData();
-    }
-
-    // Poll backend commands.
-    if (now - lastCommandPoll >= COMMAND_POLL_INTERVAL_MS)
-    {
-      lastCommandPoll = now;
-      pollCloudCommands();
-    }
-
-    // Heartbeat.
-    if (now - lastHeartbeat >= HEARTBEAT_INTERVAL_MS)
-    {
-      lastHeartbeat = now;
-      sendHeartbeat();
-    }
-
-    // Firmware update check.
-    if (now - lastOTACheck >= OTA_CHECK_INTERVAL_MS)
-    {
-      lastOTACheck = now;
-      checkAndPerformOTA();
-    }
-  }
-
-  // LED indicator: solid when cloud link is up, blinking otherwise.
   digitalWrite(LED_PIN, gsmReady ? HIGH : ((now / 500) % 2));
 
-  delay(10);
+  if (!gsmReady)
+  {
+    maintainSIM(now);
+    return;
+  }
+
+  // One network request per pass. Telemetry runs on a fixed 10 s grid
+  // (measured from the start of each send), plus immediately after a phase
+  // change. A command poll or heartbeat overdue by a full extra interval
+  // goes first, so slow requests cannot starve them.
+  const bool pollStarved      = now - lastCommandPoll >= 2 * COMMAND_INTERVAL_MS;
+  const bool heartbeatStarved = now - lastHeartbeat   >= 2 * HEARTBEAT_INTERVAL_MS;
+
+  if (pollStarved)
+  {
+    pollCloudCommands();
+    lastCommandPoll = millis();
+  }
+  else if (heartbeatStarved)
+  {
+    sendHeartbeat();
+    lastHeartbeat = millis();
+  }
+  else if (telemetryNow || now - lastSendAttempt >= TELEMETRY_INTERVAL_MS)
+  {
+    if (telemetryNow)
+    {
+      telemetryNow = false;
+      lastSendAttempt = now;
+    }
+    else
+    {
+      lastSendAttempt += TELEMETRY_INTERVAL_MS;
+      if (now - lastSendAttempt >= TELEMETRY_INTERVAL_MS)
+        lastSendAttempt = now;
+    }
+    sendTelemetry();
+  }
+  else if (now - lastCommandPoll >= COMMAND_INTERVAL_MS)
+  {
+    pollCloudCommands();
+    lastCommandPoll = millis();
+  }
+  else if (now - lastHeartbeat >= HEARTBEAT_INTERVAL_MS)
+  {
+    sendHeartbeat();
+    lastHeartbeat = millis();
+  }
+
+  // No automatic update check on the swapper: it is only updated by an `ota`
+  // command from the website (see FW_CHANNEL in firmware.h).
 }
