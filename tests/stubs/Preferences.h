@@ -17,6 +17,8 @@ class Preferences {
 
   uint32_t getUInt(const char *k, uint32_t d = 0) { auto v = get(k); return v ? strtoul(v->c_str(), nullptr, 10) : d; }
   size_t putUInt(const char *k, uint32_t v) { set(k, std::to_string(v)); return 4; }
+  unsigned long getULong(const char *k, unsigned long d = 0) { auto v = get(k); return v ? strtoul(v->c_str(), nullptr, 10) : d; }
+  size_t putULong(const char *k, unsigned long v) { set(k, std::to_string(v)); return 4; }
   float getFloat(const char *k, float d = 0) { auto v = get(k); return v ? strtof(v->c_str(), nullptr) : d; }
   size_t putFloat(const char *k, float v) { set(k, std::to_string(v)); return 4; }
   String getString(const char *k, const String &d = String()) { auto v = get(k); return v ? String(*v) : d; }

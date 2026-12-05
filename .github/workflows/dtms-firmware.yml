@@ -1,15 +1,17 @@
-name: DTMS firmware
+name: Firmware
 
 on:
   push:
     paths:
       - "Dtms/**"
-      - "tests/dtms/**"
+      - "swapper/**"
+      - "tests/**"
       - ".github/workflows/dtms-firmware.yml"
   pull_request:
     paths:
       - "Dtms/**"
-      - "tests/dtms/**"
+      - "swapper/**"
+      - "tests/**"
       - ".github/workflows/dtms-firmware.yml"
 
 permissions:
@@ -17,17 +19,17 @@ permissions:
 
 jobs:
   tests:
-    name: Host tests
+    name: Host tests (DTMS + swapper)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Install OpenSSL headers
         run: sudo apt-get update && sudo apt-get install -y libssl-dev
-      - name: Run tests
-        run: tests/dtms/run.sh
+      - name: Run tests (includes the shared-file check)
+        run: tests/run.sh
 
   compile:
-    name: Compile (ESP32 core ${{ matrix.core }})
+    name: Compile ${{ matrix.sketch }} (ESP32 core ${{ matrix.core }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -35,6 +37,7 @@ jobs:
         # Latest release of each Arduino-ESP32 line. 2.x (ESP-IDF 4) and
         # 3.x/4.x (ESP-IDF 5) take different watchdog code paths.
         core: ["2.0.17", "3.3.13", "4.0.0"]
+        sketch: ["Dtms", "swapper"]
     steps:
       - uses: actions/checkout@v4
       - uses: arduino/setup-arduino-cli@v2
@@ -48,4 +51,4 @@ jobs:
           # Core 2.x packages the image with esptool.py, which needs pyserial.
           pip install pyserial
       - name: Compile
-        run: arduino-cli compile --fqbn esp32:esp32:esp32 --warnings all Dtms
+        run: arduino-cli compile --fqbn esp32:esp32:esp32 --warnings all ${{ matrix.sketch }}

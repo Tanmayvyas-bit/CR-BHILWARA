@@ -1,18 +1,26 @@
 #pragma once
 
 // ============================================================
-// CHEtrika Rayz SWAPPER - CENTRAL FIRMWARE CONFIGURATION
+// CHETRIKA RAYZ PHASE SWAPPER - FIRMWARE CONFIGURATION
 // ============================================================
-// IMPORTANT:
-// ALL hardware pins are configured ONLY in this file.
-// Do not define/change pins anywhere else.
+// All hardware pins and timing are set here.
 // ============================================================
 
+// Raise before every build you upload. Swapper versions must not collide
+// with DTMS versions: the website stores both in one list, keyed by version.
+// Use 1.x for the swapper (DTMS uses 2.x).
 #ifndef FW_VERSION
-#define FW_VERSION "1.2.0-SIM"
+#define FW_VERSION "1.3.0"
 #endif
 
-#define FW_CHANNEL "stable"
+// The swapper does not check for updates on its own; it is only updated by
+// an `ota` command from the website that names a version. Upload swapper
+// builds on the "rc" channel so they never become the latest "stable"
+// build, which is what DTMS boards install automatically.
+#define FW_CHANNEL "rc"
+
+// Board type. OTA refuses any image built for another type (see ota.h).
+#define FW_DEVICE_TYPE "SWAPPER"
 
 // ============================================================
 // SERVER / DEVICE
@@ -22,45 +30,45 @@
 #define API_SERVER "https://api.chetrikarayz.in"
 #endif
 
-// NOTE: The runtime device identity actually used throughout this firmware
-// (deviceID, see device_id.h) is derived from the ESP32's eFuse MAC address
-// at boot, NOT from this macro. This DEVICE_ID macro is currently unused —
-// it is kept only as a documented override point in case a future build
-// needs a non-MAC-derived ID. Don't assume changing it changes deviceID.
-#ifndef DEVICE_ID
-#define DEVICE_ID "SW589724077000"
-#endif
-
-// SECURITY: every device that ships without DEVICE_API_KEY overridden at
-// build time (e.g. -DDEVICE_API_KEY=\"...\") will authenticate to the API
-// with this SAME shared placeholder key. That means any device flashed
-// without a real per-device (or at minimum per-batch) key can read/command
-// any other such device on the same key. This must be overridden per
-// device/batch before field deployment — see setup()'s startup check, which
-// refuses to arm cloud networking if this placeholder is still in use.
+// One key shared by every device built without an override. Set a real key
+// per device or batch with -DDEVICE_API_KEY=\"...\" before field use.
 #ifndef DEVICE_API_KEY
 #define DEVICE_API_KEY "cms-device-key-default"
 #endif
 
+#define API_DATA_PATH         "/api/data?api_key=" DEVICE_API_KEY
+#define API_HEARTBEAT_PATH    "/api/heartbeat?api_key=" DEVICE_API_KEY
+#define API_RESET_ENERGY_PATH "/api/iot/reset-energy?api_key=" DEVICE_API_KEY
+#define API_DEVICE_PHASE_PATH "/api/device/phase"
+#define API_FW_CHECK_PATH     "/api/iot/firmware/check"
+#define API_FW_STATUS_PATH    "/api/iot/firmware/status"
+#define API_COMMANDS_PATH     "/api/commands"
+
 // ============================================================
-// RELAY OUTPUT PINS
+// PIN MAP
 // ============================================================
-// Active LOW relay logic:
-// LOW  = Relay ON
-// HIGH = Relay OFF
+//
+// GPIO 16  -> R relay      (active LOW: LOW = relay on)
+// GPIO 17  -> Y relay
+// GPIO 18  -> B relay
+//
+// GPIO 36  <- R feedback   (active LOW: LOW = contactor closed)
+// GPIO 39  <- Y feedback   GPIO 34, 36 and 39 are input-only and have no
+// GPIO 34  <- B feedback   internal pull-ups; the board has external ones.
+//
+// GPIO 26  <- PZEM TX      (ESP32 RX)
+// GPIO 27  -> PZEM RX      (ESP32 TX)
+//
+// GPIO 32  <- A7677S TX    (ESP32 RX)
+// GPIO 33  -> A7677S RX    (ESP32 TX)
+//
+// GPIO 2   -> status LED
+// USB      -> serial console, 115200 baud
+// ============================================================
 
 #define RELAY_R_PIN 16
 #define RELAY_Y_PIN 17
 #define RELAY_B_PIN 18
-
-// ============================================================
-// CONTACTOR / RELAY FEEDBACK INPUT PINS
-// ============================================================
-// ACTIVE LOW:
-// LOW  = Contactor ON
-// HIGH = Contactor OFF
-//
-// GPIO 34, 35 and 39 are input-only on ESP32.
 
 #define FB_R 36
 #define FB_Y 39
@@ -69,95 +77,46 @@
 #define FEEDBACK_ON  LOW
 #define FEEDBACK_OFF HIGH
 
-// ============================================================
-// PZEM UART
-// ============================================================
+#define PZEM_RX_PIN 26
+#define PZEM_TX_PIN 27
 
-#define PZEM_RX_PIN 33
-#define PZEM_TX_PIN 32
-
-// ============================================================
-// SIMCOM / A7677S UART
-// ============================================================
-// ESP32 RX <- A7677S TX
-// ESP32 TX -> A7677S RX
-
-#define GSM_RX_PIN 26
-#define GSM_TX_PIN 27
-#define GSM_BAUD 921600
-
-// ============================================================
-// STATUS LED
-// ============================================================
-// Onboard LED: solid when GSM/cloud is ready, blinking while
-// offline / not provisioned.
+#define GSM_RX 32
+#define GSM_TX 33
 
 #define LED_PIN 2
-
-// ============================================================
-// USB SERIAL
-// ============================================================
 
 #define SERIAL_BAUD 115200
 
 // ============================================================
-// SWITCHING / FEEDBACK TIMING
+// SWITCHING / FEEDBACK
 // ============================================================
 
+// Time all relays stay off between releasing one phase and closing the next.
 #define DEFAULT_SWITCH_DELAY_MS 3000
+// Time allowed for a closed contactor's feedback to appear.
 #define FEEDBACK_TIMEOUT_MS 1500
+// Pause after energising a relay before checking the outputs.
 #define FEEDBACK_SETTLE_MS 100
+// A mismatch between feedback and the commanded phase must last this long
+// before it is reported, so contact bounce and noise are ignored.
+#define FEEDBACK_MISMATCH_DEBOUNCE_MS 1000
 
 // ============================================================
 // LOOP TIMING
 // ============================================================
-// The PZEM read used to run unthrottled on every ~10ms loop() pass. Each
-// PZEM004T Modbus read is actually 6 sequential register reads over a
-// 9600 baud UART, so it dominates loop timing anyway; throttling it here
-// removes needless PZEM bus traffic and makes loop() cadence predictable.
 
-#define PZEM_READ_INTERVAL_MS 0
+#define PZEM_READ_INTERVAL_MS     1000UL
+// Readings are kept through this many failed reads in a row before being
+// reported as 0, so one noisy frame does not look like a power loss.
+#define PZEM_MAX_FAILED_READS     3
 
-// How often to ask the backend for a firmware update.
-#define OTA_CHECK_INTERVAL_MS 3600000UL  // 1 hour
+#define TELEMETRY_INTERVAL_MS     10000UL
+#define COMMAND_INTERVAL_MS       10000UL
+#define HEARTBEAT_INTERVAL_MS     60000UL
+#define GSM_RETRY_INTERVAL_MS     30000UL
 
 // ============================================================
 // GSM / APN
 // ============================================================
 
 #define DEFAULT_GSM_APN "airtelgprs.com"
-
-// ============================================================
-// API PATHS
-// ============================================================
-
-#define API_DATA_PATH       "/api/data?api_key=" DEVICE_API_KEY
-#define API_FW_CHECK_PATH   "/api/iot/firmware/check"
-#define API_FW_STATUS_PATH  "/api/iot/firmware/status"
-#define API_COMMANDS_PATH   "/api/commands"
-
-// ============================================================
-// FINAL PIN MAP
-// ============================================================
-//
-// GPIO 16  -> R relay OUTPUT
-// GPIO 17  -> Y relay OUTPUT
-// GPIO 18  -> B relay OUTPUT
-//
-// GPIO 34  <- R feedback INPUT, LOW = ON
-// GPIO 35  <- Y feedback INPUT, LOW = ON
-// GPIO 39  <- B feedback INPUT, LOW = ON
-//
-// GPIO 32  <- PZEM TX / ESP32 RX
-// GPIO 33  -> PZEM RX / ESP32 TX
-//
-// GPIO 27  <- A7677S TX / ESP32 RX
-// GPIO 26  -> A7677S RX / ESP32 TX
-//
-// GPIO 2   -> STATUS LED OUTPUT
-//
-// USB Serial -> GPIO USB, 115200
-//
-// SIMCOM / A7677S ONLY
-// NO I2C
-// ============================================================

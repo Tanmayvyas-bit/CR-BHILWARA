@@ -22,13 +22,40 @@
 typedef uint8_t byte;
 typedef bool boolean;
 #define SERIAL_8N1 0x800001c
-#define INPUT_PULLUP 5
+#define LOW 0
+#define HIGH 1
+#define INPUT 0x01
+#define OUTPUT 0x03
+#define INPUT_PULLUP 0x05
 
 extern uint64_t g_vt_us;
 // Each millis() call costs 20 us so busy-wait loops make progress.
 inline unsigned long millis() { g_vt_us += 20; return (unsigned long)(g_vt_us / 1000); }
 inline void delay(unsigned long ms) { g_vt_us += (uint64_t)ms * 1000; }
-inline void pinMode(int, int) {}
+
+// Simulated GPIO. Outputs read back what was written. Tests can supply
+// input levels (e.g. contactor feedback) through `readHook`, and observe
+// writes through `writeHook`.
+struct GpioSim
+{
+  int level[64] = {};
+  int mode[64] = {};
+  std::function<int(int pin)> readHook;            // return -1 to use `level`
+  std::function<void(int pin, int value)> writeHook;
+};
+inline GpioSim &gpio() { static GpioSim g; return g; }
+
+inline void pinMode(int pin, int m) { gpio().mode[pin] = m; }
+inline void digitalWrite(int pin, int v)
+{
+  gpio().level[pin] = v ? HIGH : LOW;
+  if (gpio().writeHook) gpio().writeHook(pin, v ? HIGH : LOW);
+}
+inline int digitalRead(int pin)
+{
+  if (gpio().readHook) { int r = gpio().readHook(pin); if (r >= 0) return r; }
+  return gpio().level[pin];
+}
 inline bool isDigit(char c) { return c >= '0' && c <= '9'; }
 
 template <class T, class U> auto _amin(T a, U b) -> decltype(a < b ? a : b) { return a < b ? a : b; }

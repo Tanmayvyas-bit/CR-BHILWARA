@@ -7,10 +7,20 @@
 #include "device_id.h"
 #include "watchdog.h"
 
-#define GSM_RX 25   // ESP32 RX <- modem TX
-#define GSM_TX 26   // ESP32 TX -> modem RX
+// SHARED FILE: an identical copy lives in Dtms/ and swapper/ (Arduino can
+// only include files from the sketch's own folder). tests/check_shared.sh
+// fails CI if the copies differ. Edit one, then copy it to the other.
+//
+// Board-specific settings come from each sketch's firmware.h:
+//   GSM_RX, GSM_TX   ESP32 pins for the modem UART
+// and the sketch defines `String gsmAPN` (the cellular APN).
+
+#if !defined(GSM_RX) || !defined(GSM_TX)
+#error "Define GSM_RX and GSM_TX (ESP32 pins for the modem UART) in firmware.h"
+#endif
 
 extern HardwareSerial SerialGSM;
+extern String gsmAPN;
 
 inline String httpCmd(const String &cmd, unsigned long waitTime, bool exitOnOk = true);
 extern bool gsmReady;
@@ -260,7 +270,7 @@ inline bool initGSM()
     delay(3000);
   }
 
-  sendAT("AT+CGDCONT=1,\"IP\",\"" GSM_APN "\"", 3000);
+  sendAT(String("AT+CGDCONT=1,\"IP\",\"") + gsmAPN + "\"", 3000);
   sendAT("AT+CGATT=1", 5000);
 
   Serial.println("[GSM] Activating PDP context...");

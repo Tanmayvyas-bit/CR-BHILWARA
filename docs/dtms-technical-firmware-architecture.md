@@ -29,13 +29,15 @@ Current, power and energy are multiplied by `CT_RATIO` (40, in `data_types.h`) f
 | File | Contents |
 |---|---|
 | `Dtms.ino` | Version, scheduling loop, meter reading, telemetry, commands, serial console, self-restart |
-| `firmware.h` | Server URL, API key, APN and endpoint paths |
-| `simcom_gsm.h` | Modem bring-up, HTTP POST/GET over AT commands, response parsing, streaming download |
-| `ota.h` | OTA download, verification and flashing, plus the 6-hourly update check |
-| `watchdog.h` | Task watchdog setup for Arduino-ESP32 core 2.x and 3.x/4.x |
+| `firmware.h` | Version fallback, board type, modem pins, server URL, API key, APN and endpoint paths |
+| `simcom_gsm.h` * | Modem bring-up, HTTP POST/GET over AT commands, response parsing, streaming download |
+| `ota.h` * | OTA download, verification, device-type check and flashing, plus the update check |
+| `watchdog.h` * | Task watchdog setup for Arduino-ESP32 core 2.x and 3.x/4.x |
+| `device_id.h` * | 12-hex-digit device ID from the ESP32's factory MAC address |
 | `data_types.h` | Meter reading structure and `CT_RATIO` |
-| `device_id.h` | 12-hex-digit device ID from the ESP32's factory MAC address |
 | `serial_print.h` | Meter reading printout for the serial console |
+
+\* Shared with the swapper firmware. Arduino only compiles files inside a sketch's own folder, so `Dtms/` and `swapper/` each hold an identical copy, and `tests/check_shared.sh` (run by CI) fails if they differ. To change one, edit it in either folder and copy it to the other. Board-specific settings (`GSM_RX`, `GSM_TX`, `FW_DEVICE_TYPE`) live in each sketch's `firmware.h`.
 
 ## 4. Start-up
 
@@ -108,6 +110,12 @@ The image is downloaded in 32 KB chunks using the backend's `?start=&end=` byte 
 
 After the last chunk, the SHA-256 of the whole image must match the server's. An image without a SHA-256, or with a mismatch, is never booted. A failed attempt is retried from the start up to 3 times. One attempt is limited to 45 minutes, under the backend's 1-hour download link lifetime. Progress and results are reported to `POST /api/iot/firmware/status`.
 
+### Device-type check
+
+The website keeps DTMS and swapper builds in one list and picks updates by channel and version only, so it can offer a board the other board's firmware. Every build contains the marker `CRZ-FW-DEVICE:<type>;` (`DTMS` or `SWAPPER`, set by `FW_DEVICE_TYPE` in `firmware.h`), and an image is installed only if it contains this board's marker. The check runs after the SHA-256 check, on the whole image, so a marker anywhere in the image (including across chunk boundaries) is found.
+
+A refused image is not retried, and its SHA-256 is stored (`dtms-ota/rejsha`) so the 6-hourly check does not download it again. Builds from before this check (v2.2.1 and older) have no marker, so a board running v2.2.2 or later will not install them.
+
 ### Reinstall guard
 
 The device stores the SHA-256 of the last image it installed over the air (NVS namespace `dtms-ota`). The 6-hourly check skips an image with that SHA-256. Without this, a build uploaded with a higher version label than the `FW_VERSION` compiled into it would be reinstalled every 6 hours forever. An `ota` command from the website is not affected, so a deliberate reinstall still works.
@@ -128,6 +136,7 @@ The device stores the SHA-256 of the last image it installed over the air (NVS n
 | `dtms/boots` | Boot counter, sent in heartbeats |
 | `dtms/eoffR`, `eoffY`, `eoffB` | Energy offsets set by `reset_energy` |
 | `dtms-ota/sha` | SHA-256 of the last image installed over the air |
+| `dtms-ota/rejsha` | SHA-256 of the last image refused as built for another board type |
 
 ## 11. Serial console
 
@@ -150,15 +159,15 @@ The device stores the SHA-256 of the last image it installed over the air (NVS n
 4. Website → Firmware → Upload New, with the same version number on the `stable` channel. It becomes the latest build.
 5. Push an `ota` command to one board first and confirm it reports the new version. Other boards pick it up within 6 hours, or immediately through an `ota` command.
 
-Use the `beta` channel for test builds. Boards only check `stable`, so a beta build is only installed through an `ota` command that names its version.
+Use the `beta` channel for test builds. Boards only check `stable`, so a beta build is only installed through an `ota` command that names its version. Never upload swapper builds on `stable` (the swapper uses `rc`); a swapper build marked latest on `stable` would be refused by every DTMS board, and DTMS boards would get no update until the next DTMS upload.
 
 ## 13. Tests
 
-`tests/dtms/run.sh` builds the real firmware against host stand-ins for the Arduino core and a simulated A7677S modem, then runs each scenario from a fresh boot. Time is simulated, so ten minutes of firmware time run in under a second. It needs Linux (or WSL), `g++` and `libssl-dev`.
+`tests/run.sh` builds the real DTMS and swapper firmware against host stand-ins for the Arduino core and a simulated A7677S modem, then runs each scenario from a fresh boot. Time is simulated, so ten minutes of firmware time run in under a second. It needs Linux (or WSL), `g++` and `libssl-dev`. `tests/run.sh dtms` runs only the DTMS suite.
 
-The tests cover OTA on a clean link, lost bytes in many positions, an image that cannot be downloaded, a missing SHA-256 and the reinstall guard; telemetry timing on normal and slow networks; modem replies without a length or terminator; and the watchdog feed gaps. They were checked against older revisions of the firmware and fail on the bugs those revisions had.
+The DTMS tests cover OTA on a clean link, lost bytes in many positions, an image that cannot be downloaded, a missing SHA-256, the reinstall guard and the device-type check; telemetry timing on normal and slow networks; modem replies without a length or terminator; modem start-up after power-on; and the watchdog feed gaps. They were checked against older revisions of the firmware and fail on the bugs those revisions had.
 
-The GitHub workflow `.github/workflows/dtms-firmware.yml` runs these tests and compiles the sketch on Arduino-ESP32 cores 2.0.17, 3.3.13 and 4.0.0 for every change under `Dtms/` or `tests/dtms/`.
+The GitHub workflow `.github/workflows/dtms-firmware.yml` runs the tests, checks the shared files are identical, and compiles both sketches on Arduino-ESP32 cores 2.0.17, 3.3.13 and 4.0.0 for every change under `Dtms/`, `swapper/` or `tests/`.
 
 ## 14. Known limitations
 

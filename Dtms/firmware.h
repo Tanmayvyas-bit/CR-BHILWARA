@@ -7,6 +7,13 @@
 #endif
 #define FW_CHANNEL          "stable"
 
+// Board type. OTA refuses any image built for another type (see ota.h).
+#define FW_DEVICE_TYPE      "DTMS"
+
+// Modem UART pins.
+#define GSM_RX              25   // ESP32 RX <- modem TX
+#define GSM_TX              26   // ESP32 TX -> modem RX
+
 #ifndef API_SERVER
 #define API_SERVER          "https://chetrika-rayz.onrender.com"
 #endif
@@ -17,7 +24,8 @@
 #define DEVICE_API_KEY      "cms-device-key-default"
 #endif
 
-// Cellular APN. Override per SIM provider with -DGSM_APN="\"jionet\"" etc.
+// Cellular APN (copied into gsmAPN at start-up). Override per SIM provider
+// with -DGSM_APN="\"jionet\"" etc.
 #ifndef GSM_APN
 #define GSM_APN             "airtelgprs.com"
 #endif

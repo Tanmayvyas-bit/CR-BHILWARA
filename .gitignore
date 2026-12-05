@@ -18,8 +18,9 @@ data_clear.py
 substation_cleaned.csv
 single uart 3 pzem.ino
 
-# DTMS firmware tests (build output and downloaded ArduinoJson header)
-/tests/dtms/build/
+# Firmware tests (build output and downloaded ArduinoJson header)
+/tests/build/
 
 # Arduino "Export Compiled Binary" output
 /Dtms/build/
+/swapper/build/

@@ -7,7 +7,7 @@
 // Raise this before every build you upload. Boards install any stable build
 // with a higher version on their 6-hourly check, and a build whose version
 // is lower than its label on the website would be reinstalled forever.
-#define FW_VERSION "2.2.1"
+#define FW_VERSION "2.2.2"
 
 #include <esp_system.h>
 #include <Preferences.h>
@@ -26,6 +26,7 @@
 String deviceID;
 
 HardwareSerial SerialGSM(1);
+String gsmAPN = GSM_APN;
 bool gsmReady = false;
 unsigned long lastGSMRetry = 0;
 

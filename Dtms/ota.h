@@ -7,8 +7,77 @@
 #include "simcom_gsm.h"
 #include "device_id.h"
 
+// SHARED FILE: an identical copy lives in Dtms/ and swapper/. See the note at
+// the top of simcom_gsm.h.
+
 extern bool otaInProgress;
 extern String otaStatus;
+
+// ==================== Device-type guard ====================
+// The backend stores DTMS and swapper builds in one list and picks updates
+// only by channel and version, so it can offer a board the other board's
+// firmware. On the swapper that would be dangerous: DTMS firmware drives
+// GPIO 16 and 17 as a UART, and those pins are the swapper's R and Y relays.
+//
+// Every build therefore carries this marker (it is the search pattern
+// below, so it is always present in the image), and an update is installed
+// only if the downloaded image contains the marker for this board's type.
+// Builds made before this guard existed have no marker and are refused.
+
+#ifndef FW_DEVICE_TYPE
+#error "Define FW_DEVICE_TYPE (\"DTMS\" or \"SWAPPER\") in firmware.h"
+#endif
+
+static const char OTA_DEVICE_MARKER[] __attribute__((used)) = "CRZ-FW-DEVICE:" FW_DEVICE_TYPE ";";
+static const size_t OTA_DEVICE_MARKER_LEN = sizeof(OTA_DEVICE_MARKER) - 1;
+
+// Looks for OTA_DEVICE_MARKER in a stream of chunks, including a marker that
+// straddles two chunks.
+struct DeviceMarkerScan
+{
+  uint8_t tail[sizeof(OTA_DEVICE_MARKER)];   // last bytes of the previous chunk
+  size_t tailLen = 0;
+  bool found = false;
+
+  static bool matchAt(const uint8_t *p)
+  {
+    return memcmp(p, OTA_DEVICE_MARKER, OTA_DEVICE_MARKER_LEN) == 0;
+  }
+
+  void feed(const uint8_t *data, size_t len)
+  {
+    if (found || len == 0) return;
+    const size_t m = OTA_DEVICE_MARKER_LEN;
+
+    // Matches that start in the previous chunk's tail.
+    if (tailLen > 0)
+    {
+      uint8_t joined[2 * sizeof(OTA_DEVICE_MARKER)];
+      size_t take = (len < m - 1) ? len : m - 1;
+      memcpy(joined, tail, tailLen);
+      memcpy(joined + tailLen, data, take);
+      for (size_t i = 0; i + m <= tailLen + take; i++)
+        if (matchAt(joined + i)) { found = true; return; }
+    }
+
+    for (size_t i = 0; i + m <= len; i++)
+      if (data[i] == (uint8_t)OTA_DEVICE_MARKER[0] && matchAt(data + i)) { found = true; return; }
+
+    // Keep the last m-1 bytes (fewer if the chunk is short).
+    if (len >= m - 1)
+    {
+      memcpy(tail, data + len - (m - 1), m - 1);
+      tailLen = m - 1;
+    }
+    else
+    {
+      size_t keep = (tailLen + len > m - 1) ? m - 1 - len : tailLen;
+      memmove(tail, tail + tailLen - keep, keep);
+      memcpy(tail + keep, data, len);
+      tailLen = keep + len;
+    }
+  }
+};
 
 #ifndef OTA_REBOOT_DELAY_MS
 #define OTA_REBOOT_DELAY_MS 3000
@@ -127,6 +196,25 @@ inline void rememberInstalledSha(const String &sha)
   p.end();
 }
 
+// SHA-256 of the last image refused as built for another board type, so the
+// automatic check does not download it again and again.
+inline String lastRejectedSha()
+{
+  Preferences p;
+  if (!p.begin("dtms-ota", true)) return "";
+  String sha = p.getString("rejsha", "");
+  p.end();
+  return sha;
+}
+
+inline void rememberRejectedSha(const String &sha)
+{
+  Preferences p;
+  if (!p.begin("dtms-ota", false)) return;
+  p.putString("rejsha", sha);
+  p.end();
+}
+
 // Owns the chunk buffer so every return path frees it.
 struct ChunkBuffer
 {
@@ -176,11 +264,16 @@ inline String otaRangeUrl(const String &base, size_t start, size_t end)
 
 // One download+verify attempt, starting from a clean Update.begin(). Returns
 // true when a verified image is staged. On failure, fills in failReasonOut
-// and leaves nothing open (Update.abort() has run).
+// and leaves nothing open (Update.abort() has run). wrongDeviceOut is set
+// when the image is intact but built for another board type; retrying
+// cannot help then.
 inline bool performOTAAttempt(const String &fwUrl, const String &version,
                               size_t totalSize, const String &expectedSha256,
-                              String &failReasonOut)
+                              String &failReasonOut, bool &wrongDeviceOut)
 {
+  wrongDeviceOut = false;
+  DeviceMarkerScan marker;
+
   ChunkBuffer chunk;
   if (!chunk.allocate(OTA_CHUNK_BYTES))
   {
@@ -282,6 +375,7 @@ inline bool performOTAAttempt(const String &fwUrl, const String &version,
 
     // Commit phase: the modem is idle now, so flash work cannot lose bytes.
     sha.update(chunk.data, want);
+    marker.feed(chunk.data, want);
     if (Update.write(chunk.data, want) != want)
     {
       failReasonOut = "flash write failed at " + String((unsigned long)written)
@@ -317,6 +411,16 @@ inline bool performOTAAttempt(const String &fwUrl, const String &version,
     return false;
   }
   Serial.println("[OTA] SHA-256 verified");
+
+  if (!marker.found)
+  {
+    Serial.println("[OTA] REFUSED: this image is not a " FW_DEVICE_TYPE " build "
+                   "(it is for another board type, or predates the device-type check)");
+    failReasonOut = "not a " FW_DEVICE_TYPE " firmware image";
+    wrongDeviceOut = true;
+    Update.abort();
+    return false;
+  }
 
   if (Update.hasError() || !Update.end())
   {
@@ -382,10 +486,12 @@ inline bool performOTA(const String &fwUrl, const String &version,
     reportFirmwareStatus("downloading", version + (attempt > 1 ? " (retry " + String(attempt) + ")" : ""));
 
     failReason = "";
-    if (performOTAAttempt(fwUrl, version, totalSize, expectedSha256, failReason))
+    bool wrongDevice = false;
+    String sha = expectedSha256;
+    sha.toLowerCase();
+
+    if (performOTAAttempt(fwUrl, version, totalSize, expectedSha256, failReason, wrongDevice))
     {
-      String sha = expectedSha256;
-      sha.toLowerCase();
       rememberInstalledSha(sha);
 
       otaStatus = "Completed";
@@ -395,6 +501,15 @@ inline bool performOTA(const String &fwUrl, const String &version,
     }
 
     Serial.println("[OTA] Attempt failed: " + failReason);
+
+    if (wrongDevice)
+    {
+      rememberRejectedSha(sha);
+      otaStatus = "Refused: " + failReason;
+      reportFirmwareStatus("failed", failReason);
+      otaInProgress = false;
+      return false;
+    }
     if (attempt < OTA_MAX_FULL_ATTEMPTS)
     {
       Serial.printf("[OTA] Retrying from scratch (%d/%d)...\n", attempt + 1, OTA_MAX_FULL_ATTEMPTS);
@@ -403,7 +518,7 @@ inline bool performOTA(const String &fwUrl, const String &version,
   }
 
   Serial.println("[OTA] FAILED after " + String(OTA_MAX_FULL_ATTEMPTS) + " attempts: " + failReason);
-  otaStatus = "Failed";
+  otaStatus = "Failed: " + failReason;
   reportFirmwareStatus("failed", failReason + " (after " + String(OTA_MAX_FULL_ATTEMPTS) + " attempts)");
   otaInProgress = false;
   return false;
@@ -435,6 +550,13 @@ inline bool checkForOTAUpdate()
   {
     Serial.println("[OTA] Server offers v" + version + ", but that exact image is already installed "
                    "(it reports v" FW_VERSION "). Its FW_VERSION was not raised before upload -- skipping.");
+    return false;
+  }
+
+  if (sha.length() == 64 && sha == lastRejectedSha())
+  {
+    Serial.println("[OTA] Server offers v" + version + ", already refused as not a "
+                   FW_DEVICE_TYPE " build -- skipping.");
     return false;
   }
 
